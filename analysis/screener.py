@@ -1,0 +1,329 @@
+# =============================================================================
+# analysis/screener.py — Weekly stock scoring and ranking engine
+#
+# Runs every Sunday. Scores all Nifty 500 stocks on 9 factors.
+# Returns a ranked shortlist of top candidates for the coming week.
+# =============================================================================
+
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+import numpy as np
+import pandas as pd
+from config import (
+    SCORE_WEIGHTS, SHORTLIST_SIZE, MIN_MARKET_CAP_CR, MIN_AVG_TURNOVER_CR,
+    ATR_PCT_MIN, ATR_PCT_MAX, ANTI_SPEC_TURNOVER_PCT, MAX_STOCK_PRICE,
+    TOP_SECTORS_COUNT, EARNINGS_BLACKOUT_DAYS
+)
+from analysis.indicators import (
+    price_return, relative_return, high_52w_proximity, volume_ratio,
+    max_drawdown, atr_pct, is_golden_cross, is_above_sma
+)
+
+
+# -----------------------------------------------------------------------------
+# Hard filter
+# -----------------------------------------------------------------------------
+
+def passes_hard_filters(
+    symbol: str,
+    df: pd.DataFrame,
+    fundamentals: dict,
+    current_price: float,
+) -> tuple[bool, str]:
+    """
+    Checks all hard filters. A stock must pass ALL of these to be eligible.
+    Returns (True, "") if it passes, or (False, reason) if it fails.
+
+    Hard filters:
+    1. Price ≤ MAX_STOCK_PRICE
+    2. Enough data (200+ days for SMA)
+    3. ATR% between 1.5%–5% (moves enough but not too wild)
+    4. Anti-speculation filter (turnover < 3% of market cap)
+    5. Fundamental quality gate (ROE, D/E, earnings growth)
+    """
+    # 1. Price cap
+    if current_price > MAX_STOCK_PRICE:
+        return False, f"Price {current_price:.0f} > max {MAX_STOCK_PRICE}"
+
+    # 2. Sufficient history
+    if len(df) < 200:
+        return False, f"Insufficient data ({len(df)} days)"
+
+    # 3. ATR volatility range
+    atr = atr_pct(df)
+    if atr is None:
+        return False, "ATR calculation failed"
+    if atr < ATR_PCT_MIN:
+        return False, f"ATR {atr:.2%} too low (stock too quiet)"
+    if atr > ATR_PCT_MAX:
+        return False, f"ATR {atr:.2%} too high (stock too volatile)"
+
+    # 4. Anti-speculation: daily turnover should be < ANTI_SPEC_TURNOVER_PCT of market cap
+    market_cap = fundamentals.get("market_cap")
+    if market_cap and market_cap > 0:
+        avg_volume = float(df["Volume"].tail(10).mean())
+        approx_daily_turnover = avg_volume * current_price
+        market_cap_inr = market_cap  # Yahoo Finance returns in native currency
+        turnover_ratio = approx_daily_turnover / market_cap_inr if market_cap_inr > 0 else 0
+        if turnover_ratio > ANTI_SPEC_TURNOVER_PCT:
+            return False, f"Speculation filter: turnover {turnover_ratio:.2%} of mktcap"
+
+    # 5. Fundamental quality gate (soft — skip if data unavailable)
+    roe = fundamentals.get("roe")
+    de = fundamentals.get("debt_to_equity")
+    eg = fundamentals.get("earnings_growth")
+
+    if roe is not None and roe < 0.12:
+        return False, f"ROE {roe:.1%} < 12%"
+    if de is not None and de > 150:  # yfinance returns D/E as %, so 150 = 1.5x
+        return False, f"D/E {de:.1f} > 1.5"
+    if eg is not None and eg < 0:
+        return False, f"Negative earnings growth {eg:.1%}"
+
+    return True, ""
+
+
+# -----------------------------------------------------------------------------
+# Composite scoring
+# -----------------------------------------------------------------------------
+
+def score_stock(
+    symbol: str,
+    df: pd.DataFrame,
+    nifty_df: pd.DataFrame,
+    sector_df: pd.DataFrame | None,
+    eps_revised_up: bool = False,
+) -> dict:
+    """
+    Scores a single stock on all 9 factors. Returns a dict with raw scores
+    and a final composite score (0–100).
+
+    Args:
+        symbol:         Stock symbol
+        df:             Stock OHLCV DataFrame
+        nifty_df:       Nifty 50 OHLCV DataFrame (for relative strength)
+        sector_df:      Sector index OHLCV DataFrame (for sector-relative strength)
+        eps_revised_up: Whether EPS estimate has been revised up in last 30 days
+    """
+    close = df["Close"]
+    nifty_close = nifty_df["Close"]
+    sector_close = sector_df["Close"] if sector_df is not None else None
+
+    scores = {}
+
+    # --- 1. 6-month return (126 trading days) ---
+    ret_6m = price_return(close, 126)
+    scores["return_6m"] = _normalize(ret_6m, low=-0.30, high=0.50)
+
+    # --- 2. 3-month return (63 trading days) ---
+    ret_3m = price_return(close, 63)
+    scores["return_3m"] = _normalize(ret_3m, low=-0.20, high=0.40)
+
+    # --- 3. Relative strength vs Nifty 50 (6M) ---
+    rs_nifty = relative_return(close, nifty_close, 126)
+    scores["rs_vs_nifty"] = _normalize(rs_nifty, low=-0.20, high=0.30)
+
+    # --- 4. Relative strength vs own sector (6M) ---
+    if sector_close is not None:
+        rs_sector = relative_return(close, sector_close, 126)
+        scores["rs_vs_sector"] = _normalize(rs_sector, low=-0.20, high=0.30)
+    else:
+        scores["rs_vs_sector"] = 0.5  # Neutral if sector data unavailable
+
+    # --- 5. 52-week high proximity ---
+    prox = high_52w_proximity(close)
+    scores["high_52w_proximity"] = _normalize(prox, low=0.60, high=1.00)
+
+    # --- 6. EPS revision signal ---
+    # Binary: 1.0 if revised up, 0.3 if unknown, 0.0 if revised down
+    scores["eps_revision"] = 1.0 if eps_revised_up else 0.3
+
+    # --- 7. Volume trend (accumulation) ---
+    vol_r = volume_ratio(df["Volume"])
+    scores["volume_trend"] = _normalize(vol_r, low=0.70, high=1.50)
+
+    # --- 8. Low drawdown quality (inverse: lower drawdown = higher score) ---
+    dd = max_drawdown(close, 126)
+    # dd is negative (e.g. -0.25 = 25% drawdown). Invert: less negative = better.
+    scores["low_drawdown"] = _normalize(dd, low=-0.60, high=-0.05) if dd is not None else 0.5
+
+    # --- 9. Fundamental gate (binary pass/fail already applied upstream) ---
+    # If a stock reaches scoring, it passed fundamentals → give full score
+    scores["fundamental_gate"] = 1.0
+
+    # --- Composite score ---
+    total = 0.0
+    weights = SCORE_WEIGHTS
+    for key, weight in weights.items():
+        total += scores.get(key, 0.5) * weight
+
+    return {
+        "symbol": symbol,
+        "composite_score": round(total * 100, 2),
+        "scores": scores,
+        "return_6m": ret_6m,
+        "return_3m": ret_3m,
+        "rs_vs_nifty_6m": rs_nifty,
+        "high_52w_proximity": prox,
+        "volume_ratio": vol_r,
+        "max_drawdown_6m": dd,
+        "current_price": float(close.iloc[-1]),
+    }
+
+
+# -----------------------------------------------------------------------------
+# Sector rotation
+# -----------------------------------------------------------------------------
+
+def rank_sectors(sector_data: dict[str, pd.DataFrame], days: int = 63) -> list[str]:
+    """
+    Ranks all sectors by their 3-month return. Returns list of sector names
+    from best to worst.
+
+    Args:
+        sector_data: Dict of {sector_name: OHLCV DataFrame}
+
+    Returns:
+        List of sector names ordered best → worst, e.g. ["Nifty Defence", "Nifty IT", ...]
+    """
+    returns = {}
+    for name, df in sector_data.items():
+        if df is not None and len(df) > days:
+            ret = price_return(df["Close"], days)
+            if ret is not None:
+                returns[name] = ret
+
+    return sorted(returns.keys(), key=lambda x: returns[x], reverse=True)
+
+
+# -----------------------------------------------------------------------------
+# Full weekly screen
+# -----------------------------------------------------------------------------
+
+def run_weekly_screen(
+    price_data: dict[str, pd.DataFrame],
+    nifty_df: pd.DataFrame,
+    sector_data: dict[str, pd.DataFrame],
+    fundamentals: dict[str, dict],
+    sector_map: dict[str, str] | None = None,
+    eps_revisions: dict[str, bool] | None = None,
+) -> pd.DataFrame:
+    """
+    Main weekly screening function. Runs every Sunday.
+
+    Steps:
+    1. Rank sectors, identify top N
+    2. For each stock: apply hard filters
+    3. Score remaining stocks
+    4. Return top SHORTLIST_SIZE ranked stocks
+
+    Args:
+        price_data:     {symbol: OHLCV DataFrame} for all Nifty 500 stocks
+        nifty_df:       Nifty 50 index DataFrame
+        sector_data:    {sector_name: OHLCV DataFrame} for each sector index
+        fundamentals:   {symbol: fundamentals dict}
+        sector_map:     {symbol: sector_name} — which sector each stock belongs to
+        eps_revisions:  {symbol: True/False} — was EPS revised up recently?
+
+    Returns:
+        DataFrame with top N stocks sorted by composite_score descending
+    """
+    print("\n  [Screener] Starting weekly screen...")
+
+    # Step 1: Sector ranking
+    ranked_sectors = rank_sectors(sector_data)
+    top_sectors = set(ranked_sectors[:TOP_SECTORS_COUNT])
+    print(f"  [Screener] Top {TOP_SECTORS_COUNT} sectors: {', '.join(top_sectors)}")
+
+    results = []
+    filtered_count = 0
+    sector_filtered = 0
+
+    for symbol, df in price_data.items():
+        if df is None or df.empty:
+            continue
+
+        current_price = float(df["Close"].iloc[-1])
+        funda = fundamentals.get(symbol, {})
+
+        # Hard filter
+        passed, reason = passes_hard_filters(symbol, df, funda, current_price)
+        if not passed:
+            filtered_count += 1
+            continue
+
+        # Sector filter: only keep stocks in top N sectors
+        stock_sector = funda.get("sector") or (sector_map or {}).get(symbol)
+        sector_for_this_stock = _map_to_sector_index(stock_sector, top_sectors)
+        if top_sectors and sector_for_this_stock not in top_sectors:
+            sector_filtered += 1
+            continue
+
+        # Get sector DataFrame for relative strength calculation
+        sector_df = sector_data.get(sector_for_this_stock) if sector_for_this_stock else None
+
+        # EPS revision signal
+        eps_up = (eps_revisions or {}).get(symbol, False)
+
+        # Score the stock
+        score_result = score_stock(symbol, df, nifty_df, sector_df, eps_up)
+        results.append(score_result)
+
+    print(f"  [Screener] {filtered_count} stocks filtered by hard rules")
+    print(f"  [Screener] {sector_filtered} stocks filtered by sector rotation")
+    print(f"  [Screener] {len(results)} stocks scored")
+
+    if not results:
+        print("  [Screener] ⚠ No stocks passed all filters!")
+        return pd.DataFrame()
+
+    df_results = pd.DataFrame(results)
+    df_results = df_results.sort_values("composite_score", ascending=False)
+    shortlist = df_results.head(SHORTLIST_SIZE).reset_index(drop=True)
+    shortlist.index += 1  # Rank starts at 1
+
+    print(f"  [Screener] ✓ Shortlist of {len(shortlist)} candidates ready")
+    return shortlist
+
+
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+
+def _normalize(value: float | None, low: float, high: float) -> float:
+    """
+    Scales a raw value to a 0–1 score.
+    Values at or below 'low' → 0. Values at or above 'high' → 1. Linear in between.
+    Returns 0.5 (neutral) if value is None.
+    """
+    if value is None or np.isnan(value):
+        return 0.5
+    if high == low:
+        return 0.5
+    return max(0.0, min(1.0, (value - low) / (high - low)))
+
+
+def _map_to_sector_index(stock_sector: str | None, top_sectors: set) -> str | None:
+    """
+    Maps a stock's Yahoo Finance sector name to a sector index name.
+    Yahoo Finance uses generic names like "Technology" — we map to NSE sector names.
+    """
+    if stock_sector is None:
+        return None
+
+    # Rough mapping — extend as needed
+    mapping = {
+        "Technology": "Nifty IT",
+        "Financial Services": "Nifty Bank",
+        "Healthcare": "Nifty Pharma",
+        "Consumer Cyclical": "Nifty Auto",
+        "Consumer Defensive": "Nifty FMCG",
+        "Basic Materials": "Nifty Metal",
+        "Real Estate": "Nifty Realty",
+        "Energy": "Nifty Energy",
+        "Industrials": "Nifty Infra",
+        "Utilities": "Nifty Infra",
+        "Communication Services": "Nifty IT",
+    }
+    return mapping.get(stock_sector)

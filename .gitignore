@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+*.egg-info/
+dist/
+build/
+.env
+
+# Data cache (large binary/parquet files — regenerated on run)
+data/cache/
+
+# Runtime state (portfolio state and trade journal are runtime artifacts)
+portfolio/portfolio.json
+journal/trades.csv
+
+# Backtest output artefacts
+backtest_equity_curve.png
+backtest_trades.csv
+
+# Kite token (sensitive)
+data/cache/kite_token.json
+
+# macOS
+.DS_Store

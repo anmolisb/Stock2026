@@ -1,0 +1,24 @@
+# Core data & analysis
+yfinance>=0.2.40
+pandas>=2.0.0
+numpy>=1.24.0
+requests>=2.31.0
+python-dateutil>=2.8.2
+pyarrow>=12.0.0          # Parquet cache for price data
+
+# Reporting / display
+colorama>=0.4.6
+tabulate>=0.9.0
+
+# Telegram bot
+# [job-queue] extra includes APScheduler for the 8:30 AM / 3:45 PM schedules
+python-telegram-bot[job-queue]>=20.7
+
+# Zerodha Kite Connect (only needed when EXECUTION_MODE = "kite")
+kiteconnect>=4.1.0
+
+# Timezone support for IST schedules
+pytz>=2023.3
+
+# NSE data helpers
+nsepython>=2.9
