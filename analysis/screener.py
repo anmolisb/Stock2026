@@ -17,7 +17,7 @@ from config import (
 )
 from analysis.indicators import (
     price_return, relative_return, high_52w_proximity, volume_ratio,
-    max_drawdown, atr_pct, is_golden_cross, is_above_sma
+    max_drawdown, atr_pct, is_golden_cross, is_above_sma, sma
 )
 
 
@@ -176,16 +176,117 @@ def score_stock(
 # Sector rotation
 # -----------------------------------------------------------------------------
 
+def analyze_sectors(
+    sector_data: dict[str, pd.DataFrame],
+    nifty_df: pd.DataFrame | None = None,
+) -> dict[str, dict]:
+    """
+    Scores every sector on 4 independent indicators and returns a rich dict:
+
+        {
+          "Nifty IT": {
+              "score":       78.5,          # 0-100 composite
+              "healthy":     True,           # score >= SECTOR_HEALTH_THRESHOLD
+              "return_3m":   0.042,
+              "above_200":   True,           # sector index above its 200 SMA
+              "golden_cross":True,           # sector 50 SMA > 200 SMA
+              "rs_vs_nifty": 0.031,          # 3M outperformance vs Nifty
+              "trend_consistency": 0.65,     # fraction of last 20 days above 50 SMA
+          },
+          ...
+        }
+
+    Scoring breakdown (each component 0-100, equal weight):
+      1. Momentum      — 3-month return ranked across all sectors (best=100, worst=0)
+      2. Structure     — above 200 SMA (100) or below (0)
+      3. Relative str  — 3M return vs Nifty 50 (positive RS = >50, scaled ±20pp → 0-100)
+      4. Consistency   — fraction of last 20 days the sector closed above its 50 SMA
+                         (measures trend smoothness, not just endpoint)
+
+    A sector is "healthy" if its composite score ≥ SECTOR_HEALTH_THRESHOLD (config).
+    The broad market regime gate being closed does NOT prevent healthy sectors from
+    receiving entries — those entries are taken at reduced size (SECTOR_OVERRIDE_SIZE_PCT).
+    """
+    from config import SECTOR_HEALTH_THRESHOLD
+
+    raw: dict[str, dict] = {}
+
+    for name, df in sector_data.items():
+        if df is None or len(df) < 200:
+            continue
+        close = df["Close"]
+
+        # --- Indicator 1: 3-month return ---
+        r3m = price_return(close, 63)
+
+        # --- Indicator 2: Structure — above/below 200 SMA ---
+        sma200 = sma(close, 200)
+        above_200 = bool(close.iloc[-1] > sma200.iloc[-1]) if len(sma200.dropna()) > 0 else False
+
+        # --- Indicator 3: Golden cross (50 SMA > 200 SMA) ---
+        gc = is_golden_cross(close, 50, 200)
+
+        # --- Indicator 4: Relative strength vs Nifty (3M) ---
+        rs = None
+        if nifty_df is not None and len(nifty_df) > 63:
+            rs = relative_return(close, nifty_df["Close"], 63)
+
+        # --- Indicator 5: Trend consistency (% of last 20 days above 50 SMA) ---
+        sma50 = sma(close, 50)
+        last20_close = close.iloc[-20:]
+        last20_sma50 = sma50.iloc[-20:]
+        consistency = float((last20_close > last20_sma50).mean()) if len(last20_close) == 20 else 0.5
+
+        raw[name] = {
+            "return_3m":          r3m if r3m is not None else 0.0,
+            "above_200":          above_200,
+            "golden_cross":       gc,
+            "rs_vs_nifty":        rs if rs is not None else 0.0,
+            "trend_consistency":  consistency,
+        }
+
+    if not raw:
+        return {}
+
+    # --- Normalize momentum (rank-based 0-100 across sectors) ---
+    returns_list = [(n, v["return_3m"]) for n, v in raw.items()]
+    returns_list.sort(key=lambda x: x[1])
+    n = len(returns_list)
+    momentum_score = {name: (i / (n - 1) * 100) if n > 1 else 50
+                      for i, (name, _) in enumerate(returns_list)}
+
+    # --- Normalize relative strength (±20pp range → 0-100) ---
+    def scale_rs(rs: float) -> float:
+        return max(0.0, min(100.0, (rs + 0.20) / 0.40 * 100))
+
+    result = {}
+    for name, v in raw.items():
+        s_momentum    = momentum_score[name]
+        s_structure   = 100.0 if v["above_200"] else (50.0 if v["golden_cross"] else 0.0)
+        s_rs          = scale_rs(v["rs_vs_nifty"])
+        s_consistency = v["trend_consistency"] * 100.0
+
+        composite = (s_momentum + s_structure + s_rs + s_consistency) / 4.0
+
+        result[name] = {
+            "score":              round(composite, 1),
+            "healthy":            composite >= SECTOR_HEALTH_THRESHOLD,
+            "return_3m":          v["return_3m"],
+            "above_200":          v["above_200"],
+            "golden_cross":       v["golden_cross"],
+            "rs_vs_nifty":        v["rs_vs_nifty"],
+            "trend_consistency":  v["trend_consistency"],
+        }
+
+    return result
+
+
 def rank_sectors(sector_data: dict[str, pd.DataFrame], days: int = 63) -> list[str]:
     """
     Ranks all sectors by their 3-month return. Returns list of sector names
-    from best to worst.
-
-    Args:
-        sector_data: Dict of {sector_name: OHLCV DataFrame}
-
-    Returns:
-        List of sector names ordered best → worst, e.g. ["Nifty Defence", "Nifty IT", ...]
+    from best to worst. Kept for backward compatibility — callers that only
+    need an ordered list can use this; callers that need health scores should
+    use analyze_sectors() directly.
     """
     returns = {}
     for name, df in sector_data.items():

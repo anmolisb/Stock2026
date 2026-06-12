@@ -18,6 +18,7 @@ from config import (
     TOTAL_CAPITAL, RISK_PER_TRADE_PCT, HARD_STOP_PCT,
     ENTRY_PRICE_BUFFER_PCT, MAX_POSITIONS, MAX_POSITIONS_PER_SECTOR,
     PORTFOLIO_DRAWDOWN_HALT, MAX_POSITION_PCT, MAX_TRADE_RISK_PCT,
+    SECTOR_HEALTH_THRESHOLD, SECTOR_OVERRIDE_SIZE_PCT,
 )
 from analysis.indicators import (
     is_above_sma, is_golden_cross, current_rsi, sma
@@ -28,63 +29,108 @@ from analysis.indicators import (
 # Regime gate (market-level checks)
 # -----------------------------------------------------------------------------
 
-def _nifty_cleared_for_entry(nifty_df: pd.DataFrame) -> tuple[bool, str]:
+def _nifty_cleared_for_entry(
+    nifty_df: pd.DataFrame,
+    sector_data: dict | None = None,
+) -> tuple[bool, str, float]:
     """
-    Two-stage Nifty filter for new entries:
+    Two-stage Nifty filter for new entries, with sector-health override.
 
-    BLOCK:   Nifty is more than REGIME_ENTRY_BUFFER_PCT (0.5%) below 200 SMA.
-             A tiny dip of 0.1–0.4% is treated as noise and ignored.
+    Returns (allowed: bool, note: str, size_multiplier: float)
 
-    RE-ENTRY: Once Nifty recovers above 200 SMA, it must stay above for
-              REGIME_REENTRY_DAYS (5) consecutive days before entries resume.
-              This prevents buying into false-start recoveries.
+    ── Stage 1 — Broad market gate ──────────────────────────────────────────
+    BLOCK:    Nifty is more than REGIME_ENTRY_BUFFER_PCT (0.5%) below 200 SMA.
+    RE-ENTRY: Once recovered, must stay above for REGIME_REENTRY_DAYS (5) days.
 
-    Returns (allowed: bool, note: str)
+    ── Stage 2 — Sector-health override ─────────────────────────────────────
+    When the broad gate is CLOSED, scan all sector indices for health:
+      Each sector scores 0-100 on 4 indicators:
+        1. Momentum      — 3M return rank-normalised across sectors
+        2. Structure     — above 200 SMA / golden-cross / neither
+        3. Relative str  — 3M outperformance vs Nifty (scaled ±20pp → 0-100)
+        4. Consistency   — % of last 20 days above 50 SMA
+
+    If ANY sector scores ≥ SECTOR_HEALTH_THRESHOLD (60):
+      → entries allowed for stocks IN THAT SECTOR ONLY
+      → size_multiplier = SECTOR_OVERRIDE_SIZE_PCT (0.50) to respect macro headwind
+
+    If NO sector clears the threshold → fully blocked (multiplier 0.0).
     """
     close = nifty_df["Close"]
     sma_200 = sma(close, 200).dropna()
 
     if len(sma_200) == 0:
-        return False, "Insufficient data for 200 SMA"
+        return False, "Insufficient data for 200 SMA", 0.0
 
     current_price = float(close.iloc[-1])
-    current_sma = float(sma_200.iloc[-1])
+    current_sma   = float(sma_200.iloc[-1])
+    gap_pct       = (current_price - current_sma) / current_sma
 
-    gap_pct = (current_price - current_sma) / current_sma  # positive = above
+    broad_gate_open = False
 
-    # --- Step 1: Are we currently well enough above the 200 SMA? ---
-    # Below 200 SMA by more than the noise buffer → block immediately
-    if gap_pct < -REGIME_ENTRY_BUFFER_PCT:
-        return False, (
-            f"Nifty {gap_pct:+.2%} below 200 SMA "
-            f"(blocked when >{REGIME_ENTRY_BUFFER_PCT:.1%} below)"
-        )
+    if gap_pct >= -REGIME_ENTRY_BUFFER_PCT:
+        # Check re-entry streak
+        close_aligned = close.reindex(sma_200.index)
+        above  = close_aligned > sma_200 * (1 - REGIME_ENTRY_BUFFER_PCT)
+        streak = 0
+        for val in reversed(above.values):
+            if val: streak += 1
+            else:   break
 
-    # --- Step 2: We're above (or within noise buffer) — check confirmation streak ---
-    # Count consecutive days Nifty was above the buffered threshold
-    close_aligned = close.reindex(sma_200.index)
-    # Above = price > SMA * (1 - buffer) — same buffer applied symmetrically
-    above = close_aligned > sma_200 * (1 - REGIME_ENTRY_BUFFER_PCT)
-    streak = 0
-    for val in reversed(above.values):
-        if val:
-            streak += 1
+        if streak >= REGIME_REENTRY_DAYS:
+            broad_gate_open = True
+
+    if broad_gate_open:
+        return True, f"Nifty {gap_pct:+.2%} above 200 SMA ✓", 1.0
+
+    # ── Broad gate is closed — check sector health override ──────────────────
+    if sector_data:
+        from analysis.screener import analyze_sectors
+        sector_scores = analyze_sectors(sector_data, nifty_df)
+        healthy = {n: s for n, s in sector_scores.items() if s["healthy"]}
+
+        if healthy:
+            names = ", ".join(
+                f"{n} ({s['score']:.0f})" for n, s in
+                sorted(healthy.items(), key=lambda x: -x[1]["score"])
+            )
+            return (
+                True,
+                f"Broad gate CLOSED (Nifty {gap_pct:+.2%} below 200 SMA) — "
+                f"SECTOR OVERRIDE: {len(healthy)} healthy sector(s): {names}. "
+                f"Entries at {SECTOR_OVERRIDE_SIZE_PCT:.0%} size only.",
+                SECTOR_OVERRIDE_SIZE_PCT,
+            )
         else:
-            break
+            # Build a short summary of best sector scores for context
+            if sector_scores:
+                best = max(sector_scores.items(), key=lambda x: x[1]["score"])
+                sector_note = (
+                    f"Best sector: {best[0]} (score {best[1]['score']:.0f}/"
+                    f"{SECTOR_HEALTH_THRESHOLD} threshold)"
+                )
+            else:
+                sector_note = "No sector data available"
+            return (
+                False,
+                f"Nifty {gap_pct:+.2%} below 200 SMA. No healthy sectors. {sector_note}",
+                0.0,
+            )
 
-    if streak < REGIME_REENTRY_DAYS:
-        return False, (
-            f"Nifty recovering but needs {REGIME_REENTRY_DAYS} consecutive days above 200 SMA "
-            f"({streak}/{REGIME_REENTRY_DAYS} so far — prevents false-start whipsaw)"
-        )
-
-    return True, f"Nifty {gap_pct:+.2%} above 200 SMA for {streak}+ days ✓"
+    # No sector data passed — fall back to original hard block
+    return (
+        False,
+        f"Nifty {gap_pct:+.2%} below 200 SMA "
+        f"(blocked when >{REGIME_ENTRY_BUFFER_PCT:.1%} below)",
+        0.0,
+    )
 
 
 def check_regime(
     nifty_df: pd.DataFrame,
     vix: float | None,
     breadth_pct: float,
+    sector_data: dict | None = None,
 ) -> dict:
     """
     Checks if the overall market is healthy enough to open new positions.
@@ -103,24 +149,36 @@ def check_regime(
     """
     details = []
     all_pass = True
+    regime_size_multiplier = 1.0  # May be reduced by sector-override path
 
-    # 1. Nifty 50 — two-stage filter
-    nifty_ok, nifty_note = _nifty_cleared_for_entry(nifty_df)
+    # 1. Nifty 50 — two-stage filter (with sector-health override)
+    nifty_ok, nifty_note, regime_size_multiplier = _nifty_cleared_for_entry(
+        nifty_df, sector_data=sector_data
+    )
     details.append(("Nifty 50 regime", nifty_ok, nifty_note))
     if not nifty_ok:
         all_pass = False
 
-    # 2. Market breadth
+    # 2. Market breadth — relaxed to a WARNING when sector override is active
+    #    (breadth being low is already priced into the 50% sector-override size)
     breadth_ok = breadth_pct >= BREADTH_MIN_PCT
-    details.append((
-        f"Market breadth > {BREADTH_MIN_PCT:.0%}",
-        breadth_ok,
-        f"{breadth_pct:.1%} of Nifty 500 above 200 SMA",
-    ))
-    if not breadth_ok:
-        all_pass = False
+    if not breadth_ok and nifty_ok and regime_size_multiplier < 1.0:
+        # Sector override active → breadth gate becomes advisory, not blocking
+        details.append((
+            f"Market breadth > {BREADTH_MIN_PCT:.0%}",
+            True,   # Don't block — sector override already halves size
+            f"⚠ {breadth_pct:.1%} of Nifty 500 above 200 SMA (advisory — sector override active)",
+        ))
+    else:
+        details.append((
+            f"Market breadth > {BREADTH_MIN_PCT:.0%}",
+            breadth_ok,
+            f"{breadth_pct:.1%} of Nifty 500 above 200 SMA",
+        ))
+        if not breadth_ok:
+            all_pass = False
 
-    # 3. India VIX
+    # 3. India VIX — always hard gate regardless of sector override
     if vix is not None:
         vix_ok = vix < VIX_FULL_BLOCK
         details.append((
@@ -138,6 +196,7 @@ def check_regime(
         "details": details,
         "vix": vix,
         "breadth_pct": breadth_pct,
+        "regime_size_multiplier": regime_size_multiplier,  # 1.0 = full, 0.5 = sector override
     }
 
 
@@ -205,7 +264,10 @@ def calculate_position_size(
          naturally becomes sizeable again with no code change.
     """
     if total_capital is None:
-        total_capital = TOTAL_CAPITAL
+        # Auto-derive from live portfolio: cash + mark-to-market of all open positions
+        from portfolio.portfolio import load_portfolio, get_total_value
+        _pf = load_portfolio()
+        total_capital = get_total_value(_pf)
 
     limit_price = round(price * (1 + ENTRY_PRICE_BUFFER_PCT), 2)
     stop_loss = round(price * (1 - HARD_STOP_PCT), 2)
@@ -271,7 +333,7 @@ def check_entry_rules(
     in_shortlist: bool,
     has_earnings_soon: bool = False,
     sentiment_strongly_negative: bool = False,
-    wallet_balance: float = TOTAL_CAPITAL,
+    wallet_balance: float | None = None,
     current_positions: list = None,
     current_positions_by_sector: dict = None,
     portfolio_drawdown: float = 0.0,
@@ -309,8 +371,13 @@ def check_entry_rules(
     current_price = float(close.iloc[-1])
     current_positions = current_positions or []
     current_positions_by_sector = current_positions_by_sector or {}
-    if total_capital is None:
-        total_capital = TOTAL_CAPITAL
+    if total_capital is None or wallet_balance is None:
+        from portfolio.portfolio import load_portfolio, get_total_value
+        _pf = load_portfolio()
+        if total_capital is None:
+            total_capital = get_total_value(_pf)
+        if wallet_balance is None:
+            wallet_balance = _pf.get("cash", total_capital)
 
     rules = []
     all_pass = True

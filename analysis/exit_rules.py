@@ -91,8 +91,17 @@ def check_all_exits(
     # -------------------------------------------------------------------------
     hard_stop_price = entry_price * (1 - HARD_STOP_PCT)
     hard_stop_sma = _get_50sma(close)
-    # Stop is whichever is TIGHTER (higher price = closer to current)
-    effective_stop = max(hard_stop_price, hard_stop_sma) if hard_stop_sma else hard_stop_price
+
+    # The 50 SMA is used as a tighter stop ONLY after the first day.
+    # On the day of purchase (days_held == 0 or 1) the SMA can be above entry
+    # simply because the stock pulled back to a buy zone — using the SMA as a
+    # stop on day 0 would exit a position that was just opened correctly.
+    days_held_so_far = len(df[df.index > entry_ts])  # strictly AFTER entry bar
+    use_sma_stop = hard_stop_sma and days_held_so_far >= 1
+
+    effective_stop = (
+        max(hard_stop_price, hard_stop_sma) if use_sma_stop else hard_stop_price
+    )
 
     layer1_triggered = current_price <= effective_stop
     layers["Layer 1 — Hard Stop"] = {
@@ -131,8 +140,8 @@ def check_all_exits(
     # Layer 3 — Dip early warnings (2 of 5 in the same week = exit)
     # Only active after 5 trading days held — avoids exiting stocks that were
     # already in a warning state on the day of purchase.
+    # days_held_so_far already computed above (strictly after entry bar).
     # -------------------------------------------------------------------------
-    days_held_so_far = len(df[df.index >= entry_ts])
     warnings_fired = []
 
     if days_held_so_far >= 5:
@@ -177,6 +186,10 @@ def check_all_exits(
 
     # -------------------------------------------------------------------------
     # Layer 4 — Regime exit (Nifty below 200 SMA for N consecutive days)
+    # Skipped on the day of purchase: when the sector-override path allowed an
+    # entry despite the broad market being below the 200 SMA, we must not
+    # immediately exit the position we just opened on the very same day.
+    # Minimum 1 full trading day must pass before this layer can trigger.
     # -------------------------------------------------------------------------
     nifty_close = nifty_df["Close"]
     nifty_sma200 = sma(nifty_close, 200).dropna()
@@ -185,12 +198,15 @@ def check_all_exits(
         (nifty_aligned < nifty_sma200).tail(REGIME_EXIT_DAYS).all()
     ) if len(nifty_sma200) >= REGIME_EXIT_DAYS else False
 
-    layer4_triggered = bool(consecutive_below)
+    layer4_triggered = bool(consecutive_below) and days_held_so_far >= 1
     layers["Layer 4 — Regime Exit"] = {
         "triggered": layer4_triggered,
         "note": (
             f"Nifty below 200 SMA for {REGIME_EXIT_DAYS} consecutive days"
-            if layer4_triggered else "Market regime healthy"
+            if layer4_triggered
+            else ("Skipped — position opened today (sector override entry)"
+                  if days_held_so_far < 1 and consecutive_below
+                  else "Market regime healthy")
         ),
     }
     if layer4_triggered and not exit_triggered:
@@ -347,21 +363,25 @@ def _check_emergency_exit(
             return True, f"Panic selling: volume {vol_ratio:.1f}× avg on red day"
 
     # --- Signal 4: 3+ dip warnings firing within 5 days ---
-    # Count warnings without the 5-day guard
-    warn_count = 0
-    if price_just_crossed_below_ema(close, DIP_WARN_EMA_PERIOD, DIP_WARN_EMA_ABOVE_MIN_DAYS):
-        warn_count += 1
-    if _rsi_dropped(close):
-        warn_count += 1
-    dv = down_day_volume_ratio(df)
-    if dv and dv > DIP_WARN_VOLUME_RATIO:
-        warn_count += 1
-    if relative_underperformance(close, nifty_df["Close"],
-                                  DIP_WARN_UNDERPERFORM_DAYS, DIP_WARN_UNDERPERFORM_PCT):
-        warn_count += 1
-    if macd_just_flipped_negative(close, DIP_WARN_MACD_MIN_POSITIVE_DAYS):
-        warn_count += 1
-    if warn_count >= EMERGENCY_WARN_THRESHOLD:
-        return True, f"Cascade: {warn_count}/5 dip warnings fired simultaneously"
+    # Requires at least 2 trading days held — prevents firing on a position
+    # that was opened into a stock already showing pre-existing weakness.
+    entry_ts_local = _comparable_entry_ts(position.get("entry_date"), close.index)
+    days_held_signal4 = len(close[close.index > entry_ts_local])
+    if days_held_signal4 >= 2:
+        warn_count = 0
+        if price_just_crossed_below_ema(close, DIP_WARN_EMA_PERIOD, DIP_WARN_EMA_ABOVE_MIN_DAYS):
+            warn_count += 1
+        if _rsi_dropped(close):
+            warn_count += 1
+        dv = down_day_volume_ratio(df)
+        if dv and dv > DIP_WARN_VOLUME_RATIO:
+            warn_count += 1
+        if relative_underperformance(close, nifty_df["Close"],
+                                      DIP_WARN_UNDERPERFORM_DAYS, DIP_WARN_UNDERPERFORM_PCT):
+            warn_count += 1
+        if macd_just_flipped_negative(close, DIP_WARN_MACD_MIN_POSITIVE_DAYS):
+            warn_count += 1
+        if warn_count >= EMERGENCY_WARN_THRESHOLD:
+            return True, f"Cascade: {warn_count}/5 dip warnings fired simultaneously"
 
     return False, None

@@ -9,11 +9,14 @@ import os
 # CAPITAL & POSITION SIZING
 # -----------------------------------------------------------------------------
 
-TOTAL_CAPITAL = 5000            # Your total wallet in INR (update this as you add funds)
-RISK_PER_TRADE_PCT = 0.01       # Risk 1% of capital per trade (= ₹50 at ₹5k)
-MAX_POSITIONS = 3               # Max stocks held simultaneously (scale to 8 at ₹50k+)
+TOTAL_CAPITAL = 5000            # Seed capital for portfolio initialisation ONLY.
+                                # NOT used as a live sizing corpus — sizing always reads
+                                # the live portfolio balance (cash + open positions) at
+                                # runtime via get_total_value(load_portfolio()).
+RISK_PER_TRADE_PCT = 0.01       # Risk 1% of capital per trade (= ₹500 at ₹50k)
+MAX_POSITIONS = 8               # Max stocks held simultaneously
 MAX_POSITIONS_PER_SECTOR = 2    # Never more than 2 stocks from the same sector
-MAX_STOCK_PRICE = 3000          # Only buy stocks priced ≤ ₹3,000 (so ₹5k can buy shares)
+MAX_STOCK_PRICE = 3000          # Only buy stocks priced ≤ ₹3,000
 PORTFOLIO_DRAWDOWN_HALT = 0.10  # Halt all new entries if portfolio is down 10% from peak
 
 # Position-sizing safety rails (scale automatically with capital — see calculate_position_size)
@@ -51,6 +54,20 @@ REGIME_ENTRY_BUFFER_PCT = 0.005 # Only block entries if Nifty is >0.5% BELOW 200
 # -----------------------------------------------------------------------------
 
 TOP_SECTORS_COUNT = 3           # Only buy stocks from top N ranked sectors (by 3M return)
+
+# Sector-health regime override
+# When the broad Nifty regime gate is CLOSED (market below 200 SMA), the algo
+# will still allow entries in sectors that score above SECTOR_HEALTH_THRESHOLD.
+# These entries are taken at a reduced size (SECTOR_OVERRIDE_SIZE_PCT × normal size)
+# to respect the macro headwind while not missing isolated sector uptrends.
+#
+# Scoring: 4 equal-weight components, each 0-100
+#   1. Momentum      — 3M return ranked across sectors (rank-normalised)
+#   2. Structure     — above 200 SMA (+100), golden cross only (+50), neither (0)
+#   3. Relative str  — 3M outperformance vs Nifty, scaled from ±20pp → 0-100
+#   4. Consistency   — % of last 20 days the sector closed above its 50 SMA
+SECTOR_HEALTH_THRESHOLD  = 60   # Score (0-100) a sector must reach to be "healthy"
+SECTOR_OVERRIDE_SIZE_PCT = 0.50 # When market gate closed, size at 50% of normal
 
 # -----------------------------------------------------------------------------
 # COMPOSITE SCORING WEIGHTS (must sum to 1.0)

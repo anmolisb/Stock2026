@@ -51,7 +51,7 @@ from analysis.indicators import (
     price_just_crossed_below_ema, relative_underperformance,
     macd_just_flipped_negative,
 )
-from analysis.screener import rank_sectors, _normalize, passes_hard_filters
+from analysis.screener import rank_sectors, analyze_sectors, _normalize, passes_hard_filters
 
 
 # =============================================================================
@@ -157,8 +157,8 @@ class Backtester:
                 shortlist = self._run_screen(price_slice, nifty_slice, sector_slice, sim_date)
                 last_screen_week = week_num
 
-            # Regime gate
-            regime_ok = self._check_regime(nifty_slice, price_slice)
+            # Regime gate (returns allowed + size multiplier for sector-override path)
+            regime_ok, regime_size_mult = self._check_regime(nifty_slice, price_slice, sector_slice)
 
             # Exit checks
             for symbol in list(self.positions.keys()):
@@ -172,15 +172,15 @@ class Backtester:
                         exit_result["reason"], sim_date
                     )
 
-            # Entry checks (only if regime is healthy)
+            # Entry checks (only if regime gate passed)
             if regime_ok and len(self.positions) < MAX_POSITIONS:
                 for sym in shortlist:
                     if sym in self.positions or sym not in price_slice:
                         continue
                     df_s = price_slice[sym]
-                    if self._check_entry(sym, df_s, nifty_slice):
+                    if self._check_entry(sym, df_s, nifty_slice, regime_size_mult):
                         price = float(df_s["Close"].iloc[-1])
-                        self._execute_buy(sym, price, sim_date)
+                        self._execute_buy(sym, price, sim_date, regime_size_mult)
                         if len(self.positions) >= MAX_POSITIONS:
                             break
 
@@ -255,55 +255,65 @@ class Backtester:
         scores.sort(key=lambda x: x[1], reverse=True)
         return [sym for sym, _ in scores[:SHORTLIST_SIZE]]
 
-    def _check_regime(self, nifty_slice, price_slice) -> bool:
+    def _check_regime(self, nifty_slice, price_slice, sector_slice=None) -> tuple[bool, float]:
         """
-        Returns True if market regime allows new entries.
+        Returns (allowed: bool, size_multiplier: float).
 
-        Nifty check is two-stage (mirrors analysis/entry_rules.py):
+        Mirrors analysis/entry_rules._nifty_cleared_for_entry:
         1. Block if Nifty is >0.5% below 200 SMA (ignores noise dips)
         2. Re-entry requires REGIME_REENTRY_DAYS consecutive days above
-           (prevents buying into false-start recoveries)
+        3. Sector-health override: if broad gate is closed but ≥1 sector
+           scores ≥ SECTOR_HEALTH_THRESHOLD, allow entries at 50% size.
         """
         if len(nifty_slice) < 200:
-            return False
+            return False, 0.0
 
         close = nifty_slice["Close"]
         sma_200 = sma(close, 200).dropna()
         if len(sma_200) == 0:
-            return False
+            return False, 0.0
 
         current_price = float(close.iloc[-1])
         current_sma   = float(sma_200.iloc[-1])
         gap_pct = (current_price - current_sma) / current_sma
 
-        # Blocked if meaningfully below the 200 SMA
-        if gap_pct < -REGIME_ENTRY_BUFFER_PCT:
-            return False
+        broad_gate_open = False
+        if gap_pct >= -REGIME_ENTRY_BUFFER_PCT:
+            close_aligned = close.reindex(sma_200.index)
+            above = close_aligned > sma_200 * (1 - REGIME_ENTRY_BUFFER_PCT)
+            streak = sum(1 for _ in (
+                v for v in reversed(above.values) if v
+            ) for _ in [None] if True)
+            # Re-count properly
+            streak = 0
+            for val in reversed(above.values):
+                if val: streak += 1
+                else:   break
+            if streak >= REGIME_REENTRY_DAYS:
+                broad_gate_open = True
 
-        # Above (or within noise buffer) — require N consecutive days confirmation
-        close_aligned = close.reindex(sma_200.index)
-        above = close_aligned > sma_200 * (1 - REGIME_ENTRY_BUFFER_PCT)
-        streak = 0
-        for val in reversed(above.values):
-            if val:
-                streak += 1
-            else:
-                break
-        if streak < REGIME_REENTRY_DAYS:
-            return False
+        if broad_gate_open:
+            # Breadth check (advisory only — doesn't hard-block in sector-override mode)
+            above_count = sum(
+                1 for df in price_slice.values()
+                if df is not None and len(df) >= 200 and is_above_sma(df["Close"], 200)
+            )
+            total = len(price_slice)
+            if total > 0 and (above_count / total) < BREADTH_MIN_PCT:
+                return False, 0.0
+            return True, 1.0
 
-        # Breadth check
-        above_count = sum(
-            1 for df in price_slice.values()
-            if df is not None and len(df) >= 200 and is_above_sma(df["Close"], 200)
-        )
-        total = len(price_slice)
-        if total > 0 and (above_count / total) < BREADTH_MIN_PCT:
-            return False
+        # Broad gate closed — check sector health override
+        if sector_slice:
+            sector_scores = analyze_sectors(sector_slice, nifty_slice)
+            from config import SECTOR_HEALTH_THRESHOLD, SECTOR_OVERRIDE_SIZE_PCT
+            healthy = [n for n, s in sector_scores.items() if s["healthy"]]
+            if healthy:
+                return True, SECTOR_OVERRIDE_SIZE_PCT
 
-        return True
+        return False, 0.0
 
-    def _check_entry(self, symbol: str, df: pd.DataFrame, nifty_slice: pd.DataFrame) -> bool:
+    def _check_entry(self, symbol: str, df: pd.DataFrame, nifty_slice: pd.DataFrame, size_mult: float = 1.0) -> bool:
         """Returns True if all entry conditions are met."""
         close = df["Close"]
         if len(close) < 200:
@@ -450,11 +460,11 @@ class Backtester:
     # Order execution
     # -------------------------------------------------------------------------
 
-    def _execute_buy(self, symbol: str, price: float, sim_date):
-        """Records a simulated buy."""
+    def _execute_buy(self, symbol: str, price: float, sim_date, size_mult: float = 1.0):
+        """Records a simulated buy. size_mult < 1.0 when sector-override path is active."""
         stop = price * (1 - HARD_STOP_PCT)
         risk_per_share = price - stop
-        risk_amount = self.cash * RISK_PER_TRADE_PCT
+        risk_amount = self.cash * RISK_PER_TRADE_PCT * size_mult
         quantity = max(1, int(risk_amount / risk_per_share)) if risk_per_share > 0 else 1
         cost = price * quantity
 

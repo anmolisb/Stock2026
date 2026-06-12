@@ -36,21 +36,36 @@ def print_header():
 
 def print_regime(regime_result: dict):
     print(f"\n{Style.BRIGHT}── MARKET REGIME ──────────────────────────────────{Style.RESET_ALL}")
-    status = regime_result.get("passed", False)
-    icon = "🟢 HEALTHY" if status else "🔴 CAUTION"
-    vix = regime_result.get("vix")
+    status      = regime_result.get("passed", False)
+    size_mult   = regime_result.get("regime_size_multiplier", 1.0)
+    sector_override = status and size_mult < 1.0
+
+    if sector_override:
+        icon  = "🟡 SECTOR OVERRIDE"
+        color = Fore.YELLOW
+    elif status:
+        icon  = "🟢 HEALTHY"
+        color = Fore.GREEN
+    else:
+        icon  = "🔴 CAUTION"
+        color = Fore.RED
+
+    vix    = regime_result.get("vix")
     breadth = regime_result.get("breadth_pct", 0)
-    color = Fore.GREEN if status else Fore.RED
     print(f"  {color}{Style.BRIGHT}Market: {icon}{Style.RESET_ALL}")
     if vix:
         print(f"  India VIX: {vix:.1f}  |  Breadth: {breadth:.1%} above 200 SMA")
+    if sector_override:
+        print(f"  {Fore.YELLOW}Sector override active — sizing at {size_mult:.0%} of normal{Style.RESET_ALL}")
 
     for (check, passed, note) in regime_result.get("details", []):
         mark = f"{Fore.GREEN}✓" if passed else f"{Fore.RED}✗"
         print(f"  {mark} {check}: {note}{Style.RESET_ALL}")
 
     if not status:
-        print(f"\n  {Fore.RED}{Style.BRIGHT}⚠  NO NEW BUYS TODAY — wait for regime to recover{Style.RESET_ALL}")
+        print(f"\n  {Fore.RED}{Style.BRIGHT}⚠  NO NEW BUYS TODAY — no healthy sectors found{Style.RESET_ALL}")
+    elif sector_override:
+        print(f"\n  {Fore.YELLOW}{Style.BRIGHT}⚠  SECTOR OVERRIDE — entries allowed at {size_mult:.0%} size only{Style.RESET_ALL}")
 
 
 def print_exit_signals(exit_signals: list):
@@ -69,11 +84,15 @@ def print_exit_signals(exit_signals: list):
         )
 
 
-def print_buy_signals(buy_signals: list, regime_ok: bool):
+def print_buy_signals(buy_signals: list, regime_result: dict):
+    regime_ok   = regime_result.get("passed", False) if isinstance(regime_result, dict) else regime_result
+    size_mult   = regime_result.get("regime_size_multiplier", 1.0) if isinstance(regime_result, dict) else 1.0
     print(f"\n{Style.BRIGHT}── BUY SIGNALS ─────────────────────────────────────{Style.RESET_ALL}")
     if not regime_ok:
-        print(f"  {Fore.YELLOW}Regime gate FAILED — all buy signals suppressed{Style.RESET_ALL}")
+        print(f"  {Fore.YELLOW}Regime gate FAILED — no healthy sectors found{Style.RESET_ALL}")
         return
+    if size_mult < 1.0:
+        print(f"  {Fore.YELLOW}Sector override active — sizes at {size_mult:.0%} of normal{Style.RESET_ALL}")
     if not buy_signals:
         print(f"  No buy signals today (waiting for better setups)")
         return
@@ -176,7 +195,7 @@ def print_full_report(
     if is_sunday and shortlist_df is not None:
         print_shortlist(shortlist_df)
     print_exit_signals(exit_signals)
-    print_buy_signals(buy_signals, regime_result.get("passed", False))
+    print_buy_signals(buy_signals, regime_result)
     print_hold_positions(portfolio_summary)
     print_portfolio_summary(portfolio_summary)
     print_journal_stats(journal_stats)

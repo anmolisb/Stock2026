@@ -81,10 +81,9 @@ def save_shortlist(symbols: list[str]) -> None:
 
 def run(force_screen: bool = False, dry_run: bool = False):
     today = datetime.now().strftime("%Y-%m-%d")
-    run_screen = is_sunday() or force_screen
 
     print(f"\n🚀 Stock-Algo starting — {today}")
-    print(f"   Mode: {EXECUTION_MODE.upper()} | Screen: {'YES' if run_screen else 'NO (weekday)'}")
+    print(f"   Mode: {EXECUTION_MODE.upper()} | {'Sunday full screen' if is_sunday() or force_screen else 'Daily screen'}")
 
     # -------------------------------------------------------------------------
     # Step 1: Fetch market-level data
@@ -115,44 +114,40 @@ def run(force_screen: bool = False, dry_run: bool = False):
     # Step 3: Regime gate check
     # -------------------------------------------------------------------------
     print("\n[3/6] Checking regime gate...")
-    regime_result = check_regime(nifty_df, vix, breadth_pct)
+    regime_result = check_regime(nifty_df, vix, breadth_pct, sector_data=sector_data)
     regime_ok = regime_result["passed"]
+    regime_size_multiplier = regime_result.get("regime_size_multiplier", 1.0)
 
     # -------------------------------------------------------------------------
-    # Step 4: Weekly screen (Sundays or --screen flag)
+    # Step 4: Screen all Nifty 500 stocks with today's price data
+    # (fresh fundamentals on Sundays, cached on weekdays)
     # -------------------------------------------------------------------------
-    shortlist_df = None
-    shortlist_symbols = []
-
-    if run_screen:
-        print("\n[4/6] Running weekly screen (Sunday mode)...")
-        # Fetch fundamentals for all stocks (this takes a while — cached)
-        print("  Fetching fundamentals for screened stocks...")
-        fundamentals = {}
-        # Only fetch for stocks that passed basic price filters (price data exists)
-        eligible = [s for s, df in price_data.items() if df is not None and len(df) >= 200]
-        for sym in eligible[:200]:  # Cap at 200 to avoid rate limits on first run
-            fundamentals[sym] = get_fundamentals(sym)
-
-        shortlist_df = run_weekly_screen(
-            price_data=price_data,
-            nifty_df=nifty_df,
-            sector_data=sector_data,
-            fundamentals=fundamentals,
-        )
-
-        if not shortlist_df.empty:
-            shortlist_symbols = shortlist_df["symbol"].tolist()
-            save_shortlist(shortlist_symbols)
-            print(f"\n  Top 5 this week:")
-            for _, row in shortlist_df.head(5).iterrows():
-                r6 = row.get('return_6m')
-                r6_str = f"{r6:+.1%}" if r6 is not None else "N/A"
-                print(f"    #{int(row.name)} {row['symbol']:<14} Score: {row['composite_score']:.1f}  6M: {r6_str}")
+    if is_sunday() or force_screen:
+        print("\n[4/6] Running full screen (Sunday — fetching fresh fundamentals)...")
     else:
-        print("\n[4/6] Loading saved shortlist (weekday mode)...")
-        shortlist_symbols = load_shortlist()
-        print(f"  Shortlist has {len(shortlist_symbols)} candidates: {shortlist_symbols[:5]}...")
+        print("\n[4/6] Running daily screen against today's prices...")
+
+    fundamentals = {}
+    eligible = [s for s, df in price_data.items() if df is not None and len(df) >= 200]
+    for sym in eligible[:200]:
+        fundamentals[sym] = get_fundamentals(sym)
+
+    shortlist_df = run_weekly_screen(
+        price_data=price_data,
+        nifty_df=nifty_df,
+        sector_data=sector_data,
+        fundamentals=fundamentals,
+    )
+
+    shortlist_symbols = []
+    if not shortlist_df.empty:
+        shortlist_symbols = shortlist_df["symbol"].tolist()
+        save_shortlist(shortlist_symbols)
+        print(f"\n  Top {min(5, len(shortlist_symbols))} today:")
+        for _, row in shortlist_df.head(5).iterrows():
+            r6 = row.get('return_6m')
+            r6_str = f"{r6:+.1%}" if r6 is not None else "N/A"
+            print(f"    #{int(row.name)} {row['symbol']:<14} Score: {row['composite_score']:.1f}  6M: {r6_str}")
 
     # -------------------------------------------------------------------------
     # Step 5: Exit checks for all held positions
@@ -160,6 +155,12 @@ def run(force_screen: bool = False, dry_run: bool = False):
     print("\n[5/6] Checking exit conditions for open positions...")
     portfolio = load_portfolio()
     current_prices = {sym: float(df["Close"].iloc[-1]) for sym, df in price_data.items() if df is not None}
+
+    # If cash was added externally, bump peak_value so drawdown isn't distorted
+    total_now = get_total_value(portfolio, current_prices)
+    if total_now > portfolio.get("peak_value", 0):
+        portfolio["peak_value"] = total_now
+        save_portfolio(portfolio)
 
     exit_signals = []
     for symbol, position in list(portfolio["positions"].items()):
@@ -205,6 +206,9 @@ def run(force_screen: bool = False, dry_run: bool = False):
     positions_by_sector = get_positions_by_sector(portfolio)
     portfolio_drawdown = get_portfolio_drawdown(portfolio, current_prices)
     vix_multiplier = get_position_size_multiplier(vix)
+    # Combined size multiplier: VIX scaling × regime scaling (sector override path)
+    # e.g. VIX=18 (0.75×) + sector override (0.50×) = 0.375× of normal size
+    combined_multiplier = vix_multiplier * regime_size_multiplier
 
     # Rank sectors for entry validation
     ranked_sectors = rank_sectors(sector_data)
@@ -224,7 +228,7 @@ def run(force_screen: bool = False, dry_run: bool = False):
                 continue
 
             # Determine sector rank for this stock
-            funda = get_fundamentals(symbol) if run_screen else {}
+            funda = get_fundamentals(symbol)
             yahoo_sector = funda.get("sector", "")
             from analysis.screener import _map_to_sector_index
             sector_name = _map_to_sector_index(yahoo_sector, set(ranked_sectors[:3]))
@@ -245,7 +249,7 @@ def run(force_screen: bool = False, dry_run: bool = False):
                 current_positions=current_positions,
                 portfolio_drawdown=portfolio_drawdown,
                 total_capital=get_total_value(portfolio, current_prices),
-                size_multiplier=vix_multiplier,
+                size_multiplier=combined_multiplier,
             )
 
             if entry_result["buy_signal"]:
@@ -282,7 +286,7 @@ def run(force_screen: bool = False, dry_run: bool = False):
         journal_stats=journal_stats,
         shortlist_df=shortlist_df,
         mode=EXECUTION_MODE,
-        is_sunday=run_screen,
+        is_sunday=is_sunday() or force_screen,
     )
 
 

@@ -13,10 +13,14 @@
 #   /portfolio  — Open positions + unrealized P&L
 #   /report     — Market regime, VIX, shortlist
 #   /stats      — All-time trade journal stats
+#   /setcash    — [PAPER ONLY] Update wallet cash for testing
 #
 # SCHEDULED (IST):
 #   08:30 AM    — Kite login reminder (kite mode only, if not yet authenticated)
-#   03:45 PM    — Auto-run full analysis and push signals
+#   09:00 AM    — Morning briefing: positions, P&L, danger-zone warnings
+#   Every 30min — Intraday stop monitor (market hours 9:15–3:30 only)
+#                 Checks: hard stop breach, crash ≥5%, broke below 200 SMA
+#   03:45 PM    — Full EOD analysis: exits + entry signals
 #
 # USAGE:
 #   python3 bot/telegram_bot.py
@@ -30,6 +34,8 @@ import asyncio
 import logging
 import uuid
 from datetime import datetime, time as dtime
+
+import pandas as pd
 
 import pytz
 
@@ -167,19 +173,20 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kite_status = "✅ Authenticated" if _kite.is_authenticated() else "⚠️ Not logged in today"
 
     text = (
-        "🤖 *Stock\\-Algo Bot* is running\\!\n\n"
+        "🤖 <b>Stock-Algo Bot</b> is running!\n\n"
         f"Mode: {_mode_label()}\n"
         f"Kite: {kite_status}\n"
         f"Positions: {len(positions)}/{MAX_POSITIONS}\n"
         f"Portfolio: ₹{total:,.2f}\n\n"
-        "*Commands:*\n"
+        "<b>Commands:</b>\n"
         "/run — Run analysis now\n"
-        "/portfolio — Positions \\& P\\&L\n"
+        "/portfolio — Positions &amp; P&amp;L\n"
         "/report — Market status\n"
         "/stats — Trade journal stats\n"
-        "/login — Kite daily login"
+        "/login — Kite daily login\n"
+        + ("/setcash — Update wallet cash (paper testing)" if EXECUTION_MODE != "kite" else "")
     )
-    await update.message.reply_text(text, parse_mode="MarkdownV2")
+    await update.message.reply_text(text, parse_mode="HTML")
 
 
 # =============================================================================
@@ -229,7 +236,8 @@ async def cmd_portfolio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         df = await asyncio.to_thread(get_price_data, sym, 60)
         entry = pos["entry_price"]
         qty = pos["quantity"]
-        held = (datetime.now() - datetime.strptime(pos["entry_date"], "%Y-%m-%d")).days
+        _entry_dt = pd.to_datetime(pos.get("entry_date"), errors="coerce")
+        held = (datetime.now() - _entry_dt.to_pydatetime().replace(tzinfo=None)).days if not pd.isna(_entry_dt) else 0
 
         if df is not None and not df.empty:
             current = float(df["Close"].iloc[-1])
@@ -266,40 +274,59 @@ async def cmd_report(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("⏳ Fetching market data...")
 
-    nifty_df = await asyncio.to_thread(get_nifty50_data, 365)
-    vix = await asyncio.to_thread(get_india_vix)
+    from data.fetcher import get_sector_data
+    from config import SECTOR_INDICES
+    nifty_df    = await asyncio.to_thread(get_nifty50_data, 365)
+    vix         = await asyncio.to_thread(get_india_vix)
+    sector_data = await asyncio.to_thread(get_sector_data, SECTOR_INDICES)
 
-    # Nifty status
+    # Nifty + sector-health regime status (uses the full gate, not raw SMA check)
     nifty_info = "❓ Data unavailable"
-    regime_ok = False
+    regime_ok  = False
+    regime_mult = 0.0
+    sector_override_info = ""
     if nifty_df is not None and len(nifty_df) >= 200:
         nifty_close = float(nifty_df["Close"].iloc[-1])
-        regime_ok = is_above_sma(nifty_df["Close"], 200)
-        nifty_info = (
-            f"✅ {nifty_close:,.0f} \\(above 200 SMA\\)"
-            if regime_ok else
-            f"🔴 {nifty_close:,.0f} \\(below 200 SMA\\)"
-        )
+        regime_ok, regime_note, regime_mult = _nifty_cleared_for_entry(nifty_df, sector_data)
+        if regime_ok and regime_mult == 1.0:
+            nifty_info = f"✅ {nifty_close:,.0f} (above 200 SMA — full entries)"
+        elif regime_ok and regime_mult < 1.0:
+            nifty_info = f"⚠️ {nifty_close:,.0f} (below 200 SMA — sector override)"
+            # Show which sectors are healthy
+            from analysis.screener import analyze_sectors
+            scores = analyze_sectors(sector_data, nifty_df)
+            healthy = sorted(
+                [(n, s["score"]) for n, s in scores.items() if s["healthy"]],
+                key=lambda x: -x[1]
+            )
+            if healthy:
+                sector_override_info = (
+                    "\n<b>Healthy sectors:</b> "
+                    + ", ".join(f"{n.replace('Nifty ', '')} ({sc:.0f})" for n, sc in healthy)
+                    + f"\n<i>Entries at {regime_mult:.0%} size only</i>"
+                )
+        else:
+            nifty_info = f"🔴 {nifty_close:,.0f} (below 200 SMA — no healthy sectors)"
 
     # VIX status
     vix_info = "❓ Unavailable"
     if vix is not None:
         if vix < VIX_REDUCE_THRESHOLD:
-            vix_info = f"✅ {vix:.1f} \\(calm — full size\\)"
+            vix_info = f"✅ {vix:.1f} (calm — full size)"
         elif vix < VIX_FULL_BLOCK:
-            vix_info = f"⚠️ {vix:.1f} \\(elevated — 75% size\\)"
+            vix_info = f"⚠️ {vix:.1f} (elevated — 75% size)"
         else:
-            vix_info = f"🚫 {vix:.1f} \\(HIGH — no new entries\\)"
+            vix_info = f"🚫 {vix:.1f} (HIGH — no new entries)"
 
     entries_ok = regime_ok and (vix is None or vix < VIX_FULL_BLOCK)
 
     # Shortlist cache
     shortlist_path = "data/cache/shortlist.txt"
-    shortlist_text = "_No shortlist cached — run \\#run_"
+    shortlist_text = "<i>No shortlist cached — run /run</i>"
     if os.path.exists(shortlist_path):
         with open(shortlist_path) as f:
             syms = [s.strip() for s in f if s.strip()]
-        shortlist_text = ", ".join(_strip_ns(s) for s in syms) if syms else "_Empty_"
+        shortlist_text = ", ".join(_strip_ns(s) for s in syms) if syms else "<i>Empty</i>"
 
     portfolio = load_portfolio()
     positions = portfolio.get("positions", {})
@@ -307,15 +334,100 @@ async def cmd_report(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     now_str = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
 
     text = (
-        f"*📈 Market Report — {now_str}*\n\n"
-        f"*Nifty 50:* {nifty_info}\n"
-        f"*India VIX:* {vix_info}\n"
-        f"*New entries:* {'✅ Allowed' if entries_ok else '🚫 Blocked'}\n\n"
-        f"*Positions:* {len(positions)}/{MAX_POSITIONS}\n"
-        f"*Portfolio:* ₹{total:,.2f}\n\n"
-        f"*Weekly shortlist:*\n{shortlist_text}"
+        f"📈 <b>Market Report — {now_str}</b>\n\n"
+        f"<b>Nifty 50:</b> {nifty_info}\n"
+        f"<b>India VIX:</b> {vix_info}\n"
+        f"<b>New entries:</b> {'✅ Allowed' if entries_ok else '🚫 Blocked'}"
+        + (f" ({regime_mult:.0%} size)" if entries_ok and regime_mult < 1.0 else "")
+        + sector_override_info + "\n\n"
+        f"<b>Positions:</b> {len(positions)}/{MAX_POSITIONS}\n"
+        f"<b>Portfolio:</b> ₹{total:,.2f}\n\n"
+        f"<b>Weekly shortlist:</b>\n{shortlist_text}"
     )
-    await update.message.reply_text(text, parse_mode="MarkdownV2")
+    await update.message.reply_text(text, parse_mode="HTML")
+
+
+# =============================================================================
+# /setcash  — TESTING ONLY: manually update wallet cash balance
+# =============================================================================
+
+async def cmd_setcash(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """
+    ⚠️  PAPER-MODE TESTING HELPER — update the portfolio cash balance directly.
+
+    Usage:
+        /setcash 50000      → set cash to ₹50,000
+        /setcash +10000     → add ₹10,000 to current cash
+        /setcash -5000      → deduct ₹5,000 from current cash
+
+    In Kite (live) mode this command is blocked — the live balance is synced
+    automatically from your Zerodha account at the start of each /run.
+    """
+    if not await _guard(update):
+        return
+
+    if EXECUTION_MODE == "kite":
+        await update.message.reply_text(
+            "⛔ <b>/setcash is disabled in live (Kite) mode.</b>\n\n"
+            "Your cash balance is fetched automatically from Zerodha before each analysis run.",
+            parse_mode="HTML",
+        )
+        return
+
+    args = ctx.args
+    if not args:
+        portfolio = load_portfolio()
+        total = get_total_value(portfolio)
+        await update.message.reply_text(
+            f"💰 <b>Current wallet balance</b>\n\n"
+            f"Cash:       ₹{portfolio['cash']:,.2f}\n"
+            f"Invested:   ₹{portfolio.get('total_invested', 0):,.2f}\n"
+            f"Total equity: ₹{total:,.2f}\n\n"
+            f"<i>Usage: /setcash 50000  or  /setcash +10000  or  /setcash -5000</i>",
+            parse_mode="HTML",
+        )
+        return
+
+    raw = args[0].strip()
+    portfolio = load_portfolio()
+    old_cash = portfolio["cash"]
+
+    try:
+        if raw.startswith("+"):
+            new_cash = old_cash + float(raw[1:])
+            action = f"added ₹{float(raw[1:]):,.2f}"
+        elif raw.startswith("-"):
+            new_cash = old_cash - float(raw[1:])
+            action = f"deducted ₹{float(raw[1:]):,.2f}"
+        else:
+            new_cash = float(raw)
+            action = f"set to ₹{new_cash:,.2f}"
+    except ValueError:
+        await update.message.reply_text(
+            "❌ Invalid amount. Examples:\n"
+            "  /setcash 50000\n  /setcash +10000\n  /setcash -5000",
+        )
+        return
+
+    if new_cash < 0:
+        await update.message.reply_text(f"❌ Cash can't go negative (current: ₹{old_cash:,.2f}).")
+        return
+
+    portfolio["cash"] = round(new_cash, 2)
+    # Bump peak_value if total equity has grown (so drawdown calc stays clean)
+    total_new = get_total_value(portfolio)
+    if total_new > portfolio.get("peak_value", 0):
+        portfolio["peak_value"] = total_new
+    save_portfolio(portfolio)
+
+    await update.message.reply_text(
+        f"✅ <b>Cash balance updated</b>\n\n"
+        f"Before:  ₹{old_cash:,.2f}\n"
+        f"Change:  {action}\n"
+        f"After:   ₹{new_cash:,.2f}\n\n"
+        f"<i>Sizing will use this as the corpus on the next /run.</i>",
+        parse_mode="HTML",
+    )
 
 
 # =============================================================================
@@ -584,8 +696,11 @@ async def _run_analysis(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int | str = Non
     await send(f"🔍 *Analysis — {now_str}*\nMode: {_mode_label()}", parse_mode="Markdown")
 
     # ── 1. Fetch market data ───────────────────────────────────────────────────
-    nifty_df = await asyncio.to_thread(get_nifty50_data, 365)
-    vix = await asyncio.to_thread(get_india_vix)
+    from data.fetcher import get_sector_data
+    from config import SECTOR_INDICES
+    nifty_df    = await asyncio.to_thread(get_nifty50_data, 365)
+    vix         = await asyncio.to_thread(get_india_vix)
+    sector_data = await asyncio.to_thread(get_sector_data, SECTOR_INDICES)
 
     if nifty_df is None:
         await send("❌ Could not fetch Nifty 50 data. Try again in a few minutes.")
@@ -593,6 +708,30 @@ async def _run_analysis(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int | str = Non
 
     # ── 2. Exit checks for all open positions ──────────────────────────────────
     portfolio = load_portfolio()
+
+    # In Kite (live) mode: sync cash from Zerodha before every run so sizing
+    # always reflects the real available balance, not a stale cached value.
+    if EXECUTION_MODE == "kite":
+        live_cash = await asyncio.to_thread(_kite.get_wallet_balance)
+        if live_cash is not None:
+            old_cash = portfolio["cash"]
+            portfolio["cash"] = round(live_cash, 2)
+            # Bump peak if equity grew (top-up / profits credited)
+            total_live = get_total_value(portfolio)
+            if total_live > portfolio.get("peak_value", 0):
+                portfolio["peak_value"] = total_live
+            save_portfolio(portfolio)
+            if abs(live_cash - old_cash) > 1:   # Only log if meaningfully different
+                await send(
+                    f"💰 Cash synced from Zerodha: ₹{live_cash:,.2f} "
+                    f"(was ₹{old_cash:,.2f})"
+                )
+        else:
+            await send(
+                f"⚠️ Could not fetch live cash balance from Zerodha — "
+                f"using last cached value (₹{portfolio['cash']:,.2f})."
+            )
+
     positions = dict(portfolio.get("positions", {}))  # Copy to avoid mutation during iteration
     exit_signals_sent = 0
 
@@ -619,7 +758,8 @@ async def _run_analysis(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int | str = Non
             reason = result["exit_reason"]
             entry = pos["entry_price"]
             pnl = (current_price - entry) * qty
-            held = (datetime.now() - datetime.strptime(pos["entry_date"], "%Y-%m-%d")).days
+            _entry_dt = pd.to_datetime(pos.get("entry_date"), errors="coerce")
+            held = (datetime.now() - _entry_dt.to_pydatetime().replace(tzinfo=None)).days if not pd.isna(_entry_dt) else 0
             pnl_emoji = "🟢" if pnl >= 0 else "🔴"
 
             # Store full signal, pass only key to callback
@@ -658,9 +798,12 @@ async def _run_analysis(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int | str = Non
         await send(f"✅ *Exit check:* No exits triggered for {len(positions)} position(s).", parse_mode="Markdown")
 
     # ── 3. Entry checks ────────────────────────────────────────────────────────
-    # Use the SAME two-stage regime filter as main.py / entry_rules (0.5% noise
-    # buffer + 5-day re-entry confirmation) instead of a raw single-day SMA check.
-    regime_ok, regime_note = _nifty_cleared_for_entry(nifty_df)
+    # Two-stage regime filter + sector-health override:
+    # If broad market is closed but ≥1 sector scores ≥ SECTOR_HEALTH_THRESHOLD,
+    # entries are allowed in those sectors at SECTOR_OVERRIDE_SIZE_PCT of normal size.
+    regime_ok, regime_note, regime_size_mult = _nifty_cleared_for_entry(
+        nifty_df, sector_data=sector_data
+    )
     entry_signals_sent = 0
 
     # Portfolio-level safety gates that previously only existed in main.py
@@ -671,7 +814,7 @@ async def _run_analysis(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int | str = Non
     if not regime_ok:
         await send(
             f"⚠️ *Regime gate CLOSED* — {regime_note}\n"
-            "No new entries until the market regime clears.",
+            "No healthy sectors found. No new entries.",
             parse_mode="Markdown",
         )
     elif drawdown_halt:
@@ -692,8 +835,14 @@ async def _run_analysis(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int | str = Non
             parse_mode="Markdown",
         )
     else:
-        # VIX-aware size scaling (shared helper — same as main.py)
-        size_multiplier = get_position_size_multiplier(vix)
+        # Combined size multiplier: VIX × regime (sector-override may halve it again)
+        size_multiplier = get_position_size_multiplier(vix) * regime_size_mult
+        if regime_size_mult < 1.0:
+            await send(
+                f"⚠️ *Sector override active* — {regime_note}\n"
+                f"Sizing at {regime_size_mult:.0%} of normal.",
+                parse_mode="Markdown",
+            )
 
         # Capital base for risk sizing = total portfolio value (scales as it grows)
         total_capital = get_total_value(portfolio, current_prices_for_dd)
@@ -757,9 +906,11 @@ async def _run_analysis(ctx: ContextTypes.DEFAULT_TYPE, chat_id: int | str = Non
                 if not sizing["ok"]:
                     continue
                 qty = sizing["quantity"]
+                cost = qty * sizing["limit_price"]
+                stop = sizing["stop_loss"]
 
                 entry_signals_sent += 1
-                vix_note = f" *(VIX {vix:.1f} → {size_multiplier:.0%} size)*" if size_multiplier < 1.0 else ""
+                vix_note = f" _({size_multiplier:.0%} size — VIX/regime scaled)_" if size_multiplier < 1.0 else ""
 
                 key = _save_signal(ctx, {
                     "symbol": sym,
@@ -827,6 +978,232 @@ async def _job_login_reminder(ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# =============================================================================
+# Scheduled job: 9:00 AM IST — Morning briefing
+# =============================================================================
+
+async def _job_morning_briefing(ctx: ContextTypes.DEFAULT_TYPE):
+    """
+    9:00 AM IST daily briefing:
+      • Open positions with last-close P&L
+      • Regime status (Nifty, VIX)
+      • Stocks within 2% of their stop-loss (danger zone warning)
+      • Stocks that hit a new highest-close (trailing stop tightening)
+    """
+    portfolio = load_portfolio()
+    positions = portfolio.get("positions", {})
+    now_str   = datetime.now(IST).strftime("%d %b %Y")
+
+    # ── Regime snapshot (use cached EOD data — no fresh download needed) ──────
+    nifty_df = await asyncio.to_thread(get_nifty50_data, 365)
+    vix      = await asyncio.to_thread(get_india_vix)
+
+    regime_line = "❓ No data"
+    if nifty_df is not None:
+        nifty_close = float(nifty_df["Close"].iloc[-1])
+        from analysis.indicators import sma as _sma
+        s200 = float(_sma(nifty_df["Close"], 200).iloc[-1])
+        gap  = (nifty_close - s200) / s200
+        regime_line = (
+            f"✅ {nifty_close:,.0f} ({gap:+.1%} vs 200 SMA)"
+            if gap >= 0 else
+            f"🔴 {nifty_close:,.0f} ({gap:+.1%} vs 200 SMA)"
+        )
+    vix_line = f"VIX: {vix:.1f}" if vix else "VIX: unavailable"
+
+    lines = [
+        f"🌅 <b>Morning Briefing — {now_str}</b>",
+        "",
+        f"<b>Nifty 50:</b> {regime_line}",
+        f"<b>{vix_line}</b>",
+        "",
+    ]
+
+    if not positions:
+        lines.append("📭 No open positions — fully in cash.")
+    else:
+        lines.append(f"<b>Open positions ({len(positions)}):</b>")
+        danger_zone = []   # within 2% of stop
+        new_highs   = []   # closed at new highest-close yesterday
+
+        for sym, pos in positions.items():
+            df = await asyncio.to_thread(get_price_data, sym, 10)
+            entry = pos["entry_price"]
+            qty   = pos["quantity"]
+            stop  = pos.get("trailing_stop_price") or pos.get("stop_loss", entry * (1 - HARD_STOP_PCT))
+
+            if df is not None and not df.empty:
+                last_close = float(df["Close"].iloc[-1])
+            else:
+                last_close = entry
+
+            pnl     = (last_close - entry) * qty
+            pnl_pct = (last_close - entry) / entry
+            emoji   = "🟢" if pnl >= 0 else "🔴"
+            sign    = "+" if pnl >= 0 else ""
+
+            lines.append(
+                f"  {emoji} <b>{_strip_ns(sym)}</b>  "
+                f"₹{last_close:,.2f}  {sign}{pnl_pct:.1%}  (₹{entry:.2f} entry)"
+            )
+
+            # Danger zone: price within 2% above the stop
+            if last_close > 0 and (last_close - stop) / last_close <= 0.02:
+                danger_zone.append(f"{_strip_ns(sym)} (stop ₹{stop:.2f}, now ₹{last_close:.2f})")
+
+            # New high: last close > previous highest_close
+            prev_high = pos.get("highest_close_since_entry", entry)
+            if last_close > prev_high * 1.001:   # 0.1% buffer to avoid noise
+                new_highs.append(f"{_strip_ns(sym)} (new high ₹{last_close:.2f})")
+
+        if danger_zone:
+            lines.append("")
+            lines.append(f"⚠️ <b>Danger zone (within 2% of stop):</b>")
+            for d in danger_zone:
+                lines.append(f"  • {d}")
+
+        if new_highs:
+            lines.append("")
+            lines.append(f"📈 <b>New highs yesterday (trailing stop tightened):</b>")
+            for h in new_highs:
+                lines.append(f"  • {h}")
+
+    lines.append("")
+    lines.append("<i>Full analysis runs at 3:45 PM IST.</i>")
+
+    await ctx.bot.send_message(
+        chat_id=TELEGRAM_CHAT_ID,
+        text="\n".join(lines),
+        parse_mode="HTML",
+    )
+
+
+# =============================================================================
+# Scheduled job: Every 30 min during market hours — Intraday stop monitor
+# =============================================================================
+
+# Tracks which stop-alerts were already sent today (reset at midnight)
+_intraday_alerts_sent: set[str] = set()
+_intraday_alerts_date: str = ""
+
+
+async def _job_intraday_monitor(ctx: ContextTypes.DEFAULT_TYPE):
+    """
+    Runs every 30 minutes during NSE market hours (9:15 AM – 3:30 PM IST).
+    Checks ONLY the three intraday-relevant exit signals:
+
+      1. Hard stop      — intraday price dropped ≥8% below entry
+      2. Crash signal   — intraday drop ≥5% from previous close
+      3. Below 200 SMA  — price broke below 200-day SMA intraday
+
+    Uses yfinance 5-minute bars for the current day so we catch intraday
+    breaches that would not show up in end-of-day data.
+
+    Does NOT replace the 3:45 PM full analysis — it's a safety net only.
+    Each alert is sent at most ONCE per symbol per day.
+    """
+    global _intraday_alerts_sent, _intraday_alerts_date
+
+    now_ist  = datetime.now(IST)
+    today    = now_ist.strftime("%Y-%m-%d")
+    hour_min = now_ist.hour * 60 + now_ist.minute
+
+    # Only run during market hours 9:15 – 15:30 IST
+    if not (9 * 60 + 15 <= hour_min <= 15 * 60 + 30):
+        return
+
+    # Reset sent-set at start of each new trading day
+    if today != _intraday_alerts_date:
+        _intraday_alerts_sent = set()
+        _intraday_alerts_date = today
+
+    portfolio = load_portfolio()
+    positions = portfolio.get("positions", {})
+    if not positions:
+        return
+
+    # Fetch Nifty EOD for 200 SMA benchmark (cached — fast)
+    nifty_df = await asyncio.to_thread(get_nifty50_data, 365)
+
+    for sym, pos in positions.items():
+        if sym in _intraday_alerts_sent:
+            continue  # Already alerted today — don't spam
+
+        entry  = pos["entry_price"]
+        stop   = pos.get("trailing_stop_price") or pos.get("stop_loss", entry * (1 - HARD_STOP_PCT))
+        qty    = pos["quantity"]
+
+        # Fetch today's intraday bars (5-minute)
+        try:
+            import yfinance as yf
+            ticker = yf.Ticker(sym)
+            intra  = ticker.history(period="1d", interval="5m")
+        except Exception:
+            continue
+
+        if intra is None or intra.empty:
+            continue
+
+        current_price = float(intra["Close"].iloc[-1])
+        prev_close    = float(intra["Open"].iloc[0])   # Today's open ≈ yesterday's close
+
+        triggered = None
+
+        # 1. Hard stop / trailing stop breach
+        if current_price <= stop:
+            triggered = f"🛑 STOP HIT — {_strip_ns(sym)} at ₹{current_price:.2f} (stop ₹{stop:.2f})"
+
+        # 2. Single-day crash ≥5%
+        elif prev_close > 0 and (current_price - prev_close) / prev_close <= -EMERGENCY_SINGLE_DAY_DROP:
+            drop = (current_price - prev_close) / prev_close
+            triggered = f"💥 CRASH ALERT — {_strip_ns(sym)} down {drop:.1%} intraday (₹{current_price:.2f})"
+
+        # 3. Broke below 200 SMA intraday (using EOD 200 SMA level)
+        elif nifty_df is not None:
+            stock_eod = await asyncio.to_thread(get_price_data, sym, 365)
+            if stock_eod is not None and len(stock_eod) >= 200:
+                from analysis.indicators import sma as _sma
+                sma200_val = float(_sma(stock_eod["Close"], 200).iloc[-1])
+                if current_price < sma200_val and entry >= sma200_val:
+                    triggered = (
+                        f"📉 BELOW 200 SMA — {_strip_ns(sym)} at ₹{current_price:.2f} "
+                        f"(200 SMA: ₹{sma200_val:.2f})"
+                    )
+
+        if triggered:
+            _intraday_alerts_sent.add(sym)
+            pnl     = (current_price - entry) * qty
+            pnl_pct = (current_price - entry) / entry
+            pnl_str = f"{'+'if pnl >= 0 else ''}{pnl_pct:.1%} (₹{pnl:+,.0f})"
+            time_str = now_ist.strftime("%I:%M %p IST")
+
+            key = _save_signal(ctx, {
+                "symbol": sym,
+                "price":  current_price,
+                "qty":    qty,
+                "reason": triggered,
+                "pnl":    pnl,
+                "pnl_pct": pnl_pct,
+            })
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Sell Now",  callback_data=f"sell:{key}"),
+                InlineKeyboardButton("❌ Ignore",    callback_data=f"skip_sell:{key}"),
+            ]])
+
+            await ctx.bot.send_message(
+                chat_id=TELEGRAM_CHAT_ID,
+                text=(
+                    f"⚡ <b>INTRADAY ALERT — {time_str}</b>\n\n"
+                    f"{triggered}\n\n"
+                    f"Entry: ₹{entry:.2f}  |  P&L: {pnl_str}\n"
+                    f"Qty: {qty}  |  Value: ₹{current_price * qty:,.0f}\n\n"
+                    f"<i>Tap Sell Now to exit immediately, or Ignore to wait for EOD analysis.</i>"
+                ),
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+
+
 async def _job_analysis(ctx: ContextTypes.DEFAULT_TYPE):
     """03:45 PM IST: Auto-run full analysis."""
     await ctx.bot.send_message(
@@ -867,6 +1244,7 @@ def main():
     app.add_handler(CommandHandler("portfolio", cmd_portfolio))
     app.add_handler(CommandHandler("report",    cmd_report))
     app.add_handler(CommandHandler("stats",     cmd_stats))
+    app.add_handler(CommandHandler("setcash",   cmd_setcash))
 
     # ── Inline button callbacks ────────────────────────────────────────────────
     app.add_handler(CallbackQueryHandler(handle_callback))
@@ -876,14 +1254,21 @@ def main():
 
     # ── Scheduled jobs ─────────────────────────────────────────────────────────
     jq = app.job_queue
-    jq.run_daily(_job_login_reminder, time=dtime(hour=8,  minute=30, tzinfo=IST))
-    jq.run_daily(_job_analysis,       time=dtime(hour=15, minute=45, tzinfo=IST))
+
+    # Daily fixed-time jobs
+    jq.run_daily(_job_login_reminder,    time=dtime(hour=8,  minute=30, tzinfo=IST))
+    jq.run_daily(_job_morning_briefing,  time=dtime(hour=9,  minute=0,  tzinfo=IST))
+    jq.run_daily(_job_analysis,          time=dtime(hour=15, minute=45, tzinfo=IST))
+
+    # Intraday stop monitor — every 30 min; the job itself checks if inside market hours
+    jq.run_repeating(_job_intraday_monitor, interval=1800, first=60)  # 1800s = 30 min
 
     print(
         "\n🤖 Stock-Algo Telegram bot started\n"
         f"   Mode:      {_mode_label()}\n"
         f"   Chat ID:   {TELEGRAM_CHAT_ID}\n"
-        "   Schedule:  08:30 AM IST login reminder | 03:45 PM IST auto-analysis\n"
+        "   Schedule:  08:30 Kite reminder | 09:00 morning brief | "
+        "every 30min intraday stops | 15:45 EOD analysis\n"
         "   Press Ctrl+C to stop.\n"
     )
 

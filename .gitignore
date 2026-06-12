@@ -24,3 +24,4 @@ data/cache/kite_token.json
 
 # macOS
 .DS_Store
+.claude/
