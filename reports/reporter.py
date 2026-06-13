@@ -137,24 +137,17 @@ def print_shortlist(shortlist_df):
     if shortlist_df is None or shortlist_df.empty:
         return
     print(f"\n{Style.BRIGHT}── WEEKLY SHORTLIST (Top candidates) ───────────────{Style.RESET_ALL}")
-    def _has_value(v) -> bool:
-        return v is not None and v == v  # filters both None and NaN
-
     for rank, row in shortlist_df.iterrows():
         ret6 = row.get("return_6m")
         ret3 = row.get("return_3m")
         rs = row.get("rs_vs_nifty_6m")
-        line = (
+        print(
             f"  #{rank:<3} {Fore.CYAN}{row['symbol']:<14}{Style.RESET_ALL}"
             f"  Score: {row['composite_score']:.1f}"
+            f"  6M: {ret6:+.1%}" if ret6 is not None else ""
+            f"  3M: {ret3:+.1%}" if ret3 is not None else ""
+            f"  vs Nifty: {rs:+.1%}" if rs is not None else ""
         )
-        if _has_value(ret6):
-            line += f"  6M: {ret6:+.1%}"
-        if _has_value(ret3):
-            line += f"  3M: {ret3:+.1%}"
-        if _has_value(rs):
-            line += f"  vs Nifty: {rs:+.1%}"
-        print(line)
 
 
 def print_portfolio_summary(portfolio_summary: dict):

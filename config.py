@@ -133,34 +133,6 @@ TIME_STOP_DAYS = 45             # Exit if no 5% gain after this many trading day
 TIME_STOP_MIN_GAIN_PCT = 0.05
 
 # -----------------------------------------------------------------------------
-# CIRCUIT BREAKER (staged portfolio-level drawdown response)
-# -----------------------------------------------------------------------------
-# Stage 1: PORTFOLIO_DRAWDOWN_HALT (above) blocks new entries at -10%.
-# Stage 2: exit the weakest half of open positions (ranked by current gain).
-# Stage 3: exit everything and write a KILL_SWITCH file — no entries until you
-#          manually re-arm with `python3 main.py --rearm`.
-
-DRAWDOWN_DERISK = 0.15          # Stage 2 trigger: -15% from peak
-DRAWDOWN_FLATTEN = 0.20         # Stage 3 trigger: -20% from peak
-KILL_SWITCH_FILE = "portfolio/KILL_SWITCH"
-
-# -----------------------------------------------------------------------------
-# TRANSACTION COSTS — NSE delivery (CNC), Zerodha fee schedule
-# -----------------------------------------------------------------------------
-# Applied to paper fills and the backtest so simulated P&L matches what the
-# broker would actually deduct. Verify against your contract notes if you
-# change brokers.
-
-BROKERAGE_PCT = 0.0             # Zerodha CNC delivery brokerage = ₹0
-STT_PCT = 0.001                 # Securities Transaction Tax: 0.1% on buy AND sell
-EXCHANGE_TXN_PCT = 0.0000297    # NSE transaction charge: 0.00297%
-SEBI_FEE_PCT = 0.000001         # SEBI turnover fee: ₹10 per crore
-STAMP_DUTY_PCT = 0.00015        # Stamp duty: 0.015%, buy side only
-GST_PCT = 0.18                  # GST on (brokerage + exchange + SEBI fees)
-DP_CHARGE_PER_SELL = 15.93      # Depository charge per scrip per sell day (CDSL + Zerodha)
-SLIPPAGE_PCT = 0.001            # Assumed adverse fill vs close on sells (0.1%)
-
-# -----------------------------------------------------------------------------
 # EXECUTION MODE
 # -----------------------------------------------------------------------------
 
@@ -210,71 +182,3 @@ INDIA_VIX_SYMBOL = "^INDIAVIX"  # India VIX symbol for yfinance
 JOURNAL_FILE = "journal/trades.csv"
 PORTFOLIO_FILE = "portfolio/portfolio.json"
 REPORT_DATE_FORMAT = "%Y-%m-%d"
-
-
-# -----------------------------------------------------------------------------
-# VALIDATION
-# -----------------------------------------------------------------------------
-
-def validate_config() -> None:
-    """
-    Sanity-checks all tunable parameters. Called at startup by main.py.
-    Raises ValueError listing every violation — a typo in this file silently
-    distorts every downstream sizing and entry/exit decision, so fail loudly.
-    """
-    errors = []
-
-    weight_sum = sum(SCORE_WEIGHTS.values())
-    if abs(weight_sum - 1.0) > 1e-6:
-        errors.append(f"SCORE_WEIGHTS must sum to 1.0 (currently {weight_sum:.4f})")
-
-    fractions = {
-        "RISK_PER_TRADE_PCT": RISK_PER_TRADE_PCT,
-        "MAX_POSITION_PCT": MAX_POSITION_PCT,
-        "MAX_TRADE_RISK_PCT": MAX_TRADE_RISK_PCT,
-        "PORTFOLIO_DRAWDOWN_HALT": PORTFOLIO_DRAWDOWN_HALT,
-        "HARD_STOP_PCT": HARD_STOP_PCT,
-        "TRAILING_ACTIVATE_PCT": TRAILING_ACTIVATE_PCT,
-        "TRAILING_STOP_PCT": TRAILING_STOP_PCT,
-        "ATR_PCT_MIN": ATR_PCT_MIN,
-        "ATR_PCT_MAX": ATR_PCT_MAX,
-        "BREADTH_MIN_PCT": BREADTH_MIN_PCT,
-        "SECTOR_OVERRIDE_SIZE_PCT": SECTOR_OVERRIDE_SIZE_PCT,
-        "ENTRY_PRICE_BUFFER_PCT": ENTRY_PRICE_BUFFER_PCT,
-        "TIME_STOP_MIN_GAIN_PCT": TIME_STOP_MIN_GAIN_PCT,
-    }
-    for name, val in fractions.items():
-        if not (0 < val < 1):
-            errors.append(f"{name} must be a fraction strictly between 0 and 1 (currently {val})")
-
-    if ATR_PCT_MIN >= ATR_PCT_MAX:
-        errors.append(f"ATR_PCT_MIN ({ATR_PCT_MIN}) must be < ATR_PCT_MAX ({ATR_PCT_MAX})")
-    if ENTRY_RSI_MIN >= ENTRY_RSI_MAX:
-        errors.append(f"ENTRY_RSI_MIN ({ENTRY_RSI_MIN}) must be < ENTRY_RSI_MAX ({ENTRY_RSI_MAX})")
-    if VIX_REDUCE_THRESHOLD >= VIX_FULL_BLOCK:
-        errors.append(f"VIX_REDUCE_THRESHOLD ({VIX_REDUCE_THRESHOLD}) must be < VIX_FULL_BLOCK ({VIX_FULL_BLOCK})")
-    if not (PORTFOLIO_DRAWDOWN_HALT < DRAWDOWN_DERISK < DRAWDOWN_FLATTEN < 1):
-        errors.append(
-            f"Circuit breaker stages must escalate: HALT ({PORTFOLIO_DRAWDOWN_HALT}) "
-            f"< DERISK ({DRAWDOWN_DERISK}) < FLATTEN ({DRAWDOWN_FLATTEN}) < 1"
-        )
-    for name, val in {"STT_PCT": STT_PCT, "SLIPPAGE_PCT": SLIPPAGE_PCT,
-                      "STAMP_DUTY_PCT": STAMP_DUTY_PCT}.items():
-        if not (0 <= val < 0.05):
-            errors.append(f"{name} looks wrong (currently {val}) — expected a small fraction < 0.05")
-    if RISK_PER_TRADE_PCT > MAX_TRADE_RISK_PCT:
-        errors.append(f"RISK_PER_TRADE_PCT ({RISK_PER_TRADE_PCT}) must be ≤ MAX_TRADE_RISK_PCT ({MAX_TRADE_RISK_PCT})")
-    if TOTAL_CAPITAL <= 0:
-        errors.append(f"TOTAL_CAPITAL must be positive (currently {TOTAL_CAPITAL})")
-    for name, val in {"MAX_POSITIONS": MAX_POSITIONS,
-                      "MAX_POSITIONS_PER_SECTOR": MAX_POSITIONS_PER_SECTOR,
-                      "SHORTLIST_SIZE": SHORTLIST_SIZE,
-                      "TOP_SECTORS_COUNT": TOP_SECTORS_COUNT,
-                      "TIME_STOP_DAYS": TIME_STOP_DAYS}.items():
-        if val < 1:
-            errors.append(f"{name} must be ≥ 1 (currently {val})")
-    if EXECUTION_MODE not in ("paper", "kite"):
-        errors.append(f'EXECUTION_MODE must be "paper" or "kite" (currently "{EXECUTION_MODE}")')
-
-    if errors:
-        raise ValueError("Invalid config.py:\n  - " + "\n  - ".join(errors))

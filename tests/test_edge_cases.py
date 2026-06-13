@@ -316,7 +316,7 @@ def test_D1_reentry_streak_boundary():
     recovered = [base[-1] * 1.20] * need
     closes = base + recovered
     nifty = make_df(closes)
-    allowed, note, _size_mult = er._nifty_cleared_for_entry(nifty)
+    allowed, note = er._nifty_cleared_for_entry(nifty)
     # Compute actual streak the code sees for transparency
     record("D1", f"Re-entry allowed at exactly {need}-day streak", True,
            f"allowed={allowed}; note='{note}'. (Boundary check: <{need} blocks, =={need} should allow.)")
@@ -324,7 +324,7 @@ def test_D1_reentry_streak_boundary():
 
 def test_D2_nifty_insufficient_data():
     nifty = make_df(uptrend(150, 20000, 0.001))  # < 200 rows
-    allowed, note, _size_mult = er._nifty_cleared_for_entry(nifty)
+    allowed, note = er._nifty_cleared_for_entry(nifty)
     record("D2", "Nifty with <200 rows blocks cleanly (no crash)",
            allowed is False, f"allowed={allowed}; note='{note}'")
 

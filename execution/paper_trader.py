@@ -14,11 +14,10 @@ from portfolio.portfolio import (
     load_portfolio, save_portfolio, add_position, remove_position,
     update_trailing_stops, get_total_value,
 )
-from execution.costs import buy_charges, sell_charges, sell_fill_price
 from journal.logger import log_trade
 
 
-def execute_buy(signal: dict, sector: str = "Unknown", entered_via_override: bool = False) -> dict:
+def execute_buy(signal: dict, sector: str = "Unknown") -> dict:
     """
     Simulates a buy order in paper trading mode.
 
@@ -42,13 +41,12 @@ def execute_buy(signal: dict, sector: str = "Unknown", entered_via_override: boo
 
     portfolio = load_portfolio()
 
-    # Check we have enough cash including transaction charges (safety check)
-    charges = buy_charges(price, quantity)
-    cost = price * quantity + charges
+    # Check we have enough cash (safety check)
+    cost = price * quantity
     if portfolio["cash"] < cost:
         return {
             "status": "REJECTED",
-            "reason": f"Insufficient cash: need ₹{cost:.0f} (incl. ₹{charges:.0f} charges), have ₹{portfolio['cash']:.0f}",
+            "reason": f"Insufficient cash: need ₹{cost:.0f}, have ₹{portfolio['cash']:.0f}",
             "symbol": symbol,
         }
 
@@ -60,11 +58,10 @@ def execute_buy(signal: dict, sector: str = "Unknown", entered_via_override: boo
             "symbol": symbol,
         }
 
-    # Fill at limit price (the limit already carries the entry buffer over close)
+    # Simulate fill at limit price (paper trading: assume fills at limit price)
     fill_price = price
 
-    portfolio = add_position(portfolio, symbol, fill_price, quantity, stop_loss, sector,
-                             charges=charges, entered_via_override=entered_via_override)
+    portfolio = add_position(portfolio, symbol, fill_price, quantity, stop_loss, sector)
 
     # Update peak value
     total = get_total_value(portfolio, {symbol: fill_price})
@@ -80,7 +77,6 @@ def execute_buy(signal: dict, sector: str = "Unknown", entered_via_override: boo
         "fill_price": fill_price,
         "quantity": quantity,
         "cost": cost,
-        "charges": charges,
         "stop_loss": stop_loss,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -95,7 +91,7 @@ def execute_buy(signal: dict, sector: str = "Unknown", entered_via_override: boo
         "exit_reason": None,
     })
 
-    print(f"  [Paper] 🟢 BUY  {symbol} × {quantity} @ ₹{fill_price:.2f} | Stop: ₹{stop_loss:.2f} | Cost: ₹{cost:.2f} (incl. ₹{charges:.2f} charges)")
+    print(f"  [Paper] 🟢 BUY  {symbol} × {quantity} @ ₹{fill_price:.2f} | Stop: ₹{stop_loss:.2f} | Cost: ₹{cost:.2f}")
     return order_result
 
 
@@ -122,11 +118,9 @@ def execute_sell(symbol: str, exit_price: float, exit_reason: str) -> dict:
 
     pos = portfolio["positions"][symbol]
     quantity = pos["quantity"]
-    fill_price = sell_fill_price(exit_price)  # Slight adverse fill vs close
-    charges = sell_charges(fill_price, quantity)
+    fill_price = exit_price  # Paper trade: assume fills at last close
 
-    portfolio, trade_summary = remove_position(portfolio, symbol, fill_price, exit_reason,
-                                               charges=charges)
+    portfolio, trade_summary = remove_position(portfolio, symbol, fill_price, exit_reason)
     save_portfolio(portfolio)
 
     order_result = {
@@ -136,8 +130,7 @@ def execute_sell(symbol: str, exit_price: float, exit_reason: str) -> dict:
         "action": "SELL",
         "fill_price": fill_price,
         "quantity": quantity,
-        "proceeds": fill_price * quantity - charges,
-        "charges": charges,
+        "proceeds": fill_price * quantity,
         "pnl": trade_summary["pnl"],
         "pnl_pct": trade_summary["pnl_pct"],
         "exit_reason": exit_reason,
