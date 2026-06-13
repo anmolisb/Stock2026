@@ -6,6 +6,7 @@
 # =============================================================================
 
 import io
+import json
 import os
 import sys
 import time
@@ -200,6 +201,15 @@ def get_india_vix(days: int = 30) -> float | None:
     return None
 
 
+def get_india_vix_history(days: int = DATA_LOOKBACK_DAYS) -> pd.DataFrame | None:
+    """
+    Returns the full India VIX OHLCV history (for backtests that need a
+    point-in-time VIX on each simulated day). get_india_vix() returns just
+    the latest value for live runs.
+    """
+    return get_price_data(INDIA_VIX_SYMBOL, days)
+
+
 def get_sector_data(sector_indices: dict[str, str], days: int = DATA_LOOKBACK_DAYS) -> dict[str, pd.DataFrame]:
     """
     Fetches price data for all sector indices.
@@ -218,23 +228,47 @@ def get_sector_data(sector_indices: dict[str, str], days: int = DATA_LOOKBACK_DA
     return result
 
 
-def get_fundamentals(symbol: str) -> dict:
-    """
-    Fetches basic fundamental data for a stock via yfinance.
-    Used for the quality gate: ROE, Debt/Equity, earnings growth.
+# Fundamentals change slowly — refresh weekly. Per-call .info requests are the
+# slowest, most rate-limited part of yfinance, so cache to disk per symbol.
+FUNDAMENTALS_CACHE_DAYS = 7
 
-    Note: yfinance fundamentals are sourced from Yahoo Finance and may
-    be delayed or incomplete for some Indian stocks. Manual verification
-    on Screener.in is recommended for final decisions.
+_EMPTY_FUNDAMENTALS = {
+    "roe": None,
+    "debt_to_equity": None,
+    "earnings_growth": None,
+    "pe_ratio": None,
+    "market_cap": None,
+    "sector": None,
+    "industry": None,
+}
 
-    Returns dict with keys: roe, debt_to_equity, earnings_growth
-    Returns None values for any data that can't be fetched.
+
+def get_fundamentals(symbol: str, force_refresh: bool = False) -> dict:
     """
+    Fetches basic fundamental data for a stock via yfinance, with a 7-day
+    disk cache. Used for the quality gate (ROE, D/E, earnings growth), the
+    market-cap filter, and sector mapping.
+
+    Cache behaviour:
+    - Fresh cache (≤ FUNDAMENTALS_CACHE_DAYS old) → returned without a network call
+    - force_refresh=True (Sunday full screen) → always re-fetches
+    - Fetch fails or returns nothing → falls back to a stale cache if one
+      exists, else returns the all-None dict
+
+    Note: yfinance fundamentals may be delayed or incomplete for some Indian
+    stocks. Manual verification on Screener.in is recommended for final decisions.
+    """
+    cache_path = _funda_cache_path(symbol)
+    cached = _load_funda_cache(cache_path)
+
+    if cached is not None and not force_refresh:
+        data, age_days = cached
+        if age_days <= FUNDAMENTALS_CACHE_DAYS:
+            return data
+
     try:
-        ticker = yf.Ticker(symbol)
-        info = ticker.info
-
-        return {
+        info = yf.Ticker(symbol).info
+        data = {
             "roe": info.get("returnOnEquity"),             # e.g. 0.18 = 18%
             "debt_to_equity": info.get("debtToEquity"),    # e.g. 0.5 = 50%
             "earnings_growth": info.get("earningsGrowth"), # YoY EPS growth
@@ -243,17 +277,76 @@ def get_fundamentals(symbol: str) -> dict:
             "sector": info.get("sector"),
             "industry": info.get("industry"),
         }
-
+        if any(v is not None for v in data.values()):
+            _save_funda_cache(data, cache_path)
+            return data
     except Exception:
-        return {
-            "roe": None,
-            "debt_to_equity": None,
-            "earnings_growth": None,
-            "pe_ratio": None,
-            "market_cap": None,
-            "sector": None,
-            "industry": None,
-        }
+        pass
+
+    # Fetch failed or came back empty — a stale cache beats nothing
+    if cached is not None:
+        return cached[0]
+    return dict(_EMPTY_FUNDAMENTALS)
+
+
+# Earnings dates move around; re-check every few days.
+EARNINGS_CACHE_DAYS = 3
+
+
+def get_next_earnings_date(symbol: str, force_refresh: bool = False) -> str | None:
+    """
+    Returns the next scheduled earnings date as "YYYY-MM-DD", or None if
+    unknown. Cached on disk for EARNINGS_CACHE_DAYS (None results too, so a
+    symbol without data isn't re-fetched every run).
+
+    Source is yfinance's calendar, which is best-effort for NSE stocks —
+    callers must treat None as "unknown", not "no earnings soon".
+    """
+    cache_path = _funda_cache_path(symbol).replace(".json", "_earnings.json")
+    cached = _load_funda_cache(cache_path)
+    if cached is not None and not force_refresh:
+        data, age_days = cached
+        if age_days <= EARNINGS_CACHE_DAYS:
+            return data.get("next_earnings")
+
+    try:
+        cal = yf.Ticker(symbol).calendar
+        dates = []
+        if isinstance(cal, dict):
+            dates = cal.get("Earnings Date") or []
+        elif cal is not None and hasattr(cal, "loc") and "Earnings Date" in getattr(cal, "index", []):
+            dates = list(cal.loc["Earnings Date"])
+        today = datetime.now().date()
+        future = sorted(
+            d for d in (pd.Timestamp(x).date() for x in dates if x is not None)
+            if d >= today
+        )
+        result = future[0].isoformat() if future else None
+        _save_funda_cache({"next_earnings": result}, cache_path)
+        return result
+    except Exception:
+        if cached is not None:
+            return cached[0].get("next_earnings")
+        return None
+
+
+def is_earnings_blackout(next_earnings: str | None, blackout_trading_days: int) -> bool:
+    """
+    True if `next_earnings` (ISO date) falls within the next
+    `blackout_trading_days` trading days. Unknown date → False (rule is
+    best-effort; the screen's quality gates still apply).
+    """
+    if not next_earnings:
+        return False
+    try:
+        earnings_date = pd.Timestamp(next_earnings).date()
+    except (ValueError, TypeError):
+        return False
+    today = datetime.now().date()
+    if earnings_date < today:
+        return False
+    trading_days_until = int(np.busday_count(today.isoformat(), earnings_date.isoformat()))
+    return trading_days_until <= blackout_trading_days
 
 
 # -----------------------------------------------------------------------------
@@ -266,6 +359,32 @@ def _price_cache_path(symbol: str) -> str:
     # Replace ^ and . so filenames are valid on all OS
     safe_name = symbol.replace("^", "IDX_").replace(".", "_")
     return os.path.join(DATA_CACHE_DIR, f"{safe_name}.parquet")
+
+
+def _funda_cache_path(symbol: str) -> str:
+    """Returns the local fundamentals cache file path for a symbol."""
+    funda_dir = os.path.join(DATA_CACHE_DIR, "fundamentals")
+    os.makedirs(funda_dir, exist_ok=True)
+    safe_name = symbol.replace("^", "IDX_").replace(".", "_")
+    return os.path.join(funda_dir, f"{safe_name}.json")
+
+
+def _save_funda_cache(data: dict, cache_path: str) -> None:
+    with open(cache_path, "w") as f:
+        json.dump(data, f)
+
+
+def _load_funda_cache(cache_path: str) -> tuple[dict, float] | None:
+    """Returns (data, age_in_days) or None if no readable cache exists."""
+    if not os.path.exists(cache_path):
+        return None
+    try:
+        with open(cache_path) as f:
+            data = json.load(f)
+        age = datetime.now() - datetime.fromtimestamp(os.path.getmtime(cache_path))
+        return data, age.total_seconds() / 86400
+    except Exception:
+        return None
 
 
 def _is_cache_fresh(cache_path: str) -> bool:

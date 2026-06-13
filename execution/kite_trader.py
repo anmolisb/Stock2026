@@ -143,6 +143,111 @@ class KiteTrader:
         print("  [Kite] 📝 PAPER MODE: Holdings check skipped")
         return []
 
+    def get_order_status(self, order_id: str) -> dict | None:
+        """
+        Returns the latest state of an order:
+            {"status": "COMPLETE" | "REJECTED" | "CANCELLED" | "OPEN" | ...,
+             "average_price": float, "filled_quantity": int}
+        None if the order can't be looked up (or in paper mode).
+        """
+        if self.kite and self.access_token and EXECUTION_MODE == "kite":
+            try:
+                history = self.kite.order_history(order_id)
+                last = history[-1]
+                return {
+                    "status": last.get("status"),
+                    "average_price": float(last.get("average_price") or 0),
+                    "filled_quantity": int(last.get("filled_quantity") or 0),
+                }
+            except Exception as e:
+                print(f"  [Kite] ⚠️ Could not fetch order {order_id}: {e}")
+                return None
+        return None
+
+    # -------------------------------------------------------------------------
+    # Reconciliation — local portfolio.json vs broker truth
+    # -------------------------------------------------------------------------
+
+    def reconcile(self, portfolio: dict) -> tuple[list[str], bool]:
+        """
+        Reconciles local state against Kite before any trading decision.
+        Mutates `portfolio` in place (caller saves). Returns (notes, ok);
+        ok=False means a mismatch needs human eyes — block new entries.
+
+        Two passes:
+        1. Pending fills — positions recorded with fill_confirmed=False:
+           COMPLETE  → confirm, rebase entry to the actual average fill price
+           REJECTED/CANCELLED → remove the position and restore its cash
+           OPEN      → leave pending (noted)
+        2. Holdings diff — every confirmed local position must exist in Kite
+           holdings with a matching quantity. Positions younger than 2 days
+           are tolerated (T+1 settlement keeps them out of holdings).
+        """
+        notes = []
+        ok = True
+
+        if not (self.kite and self.access_token and EXECUTION_MODE == "kite"):
+            return notes, True  # Paper mode: local state is the only truth
+
+        # ── Pass 1: resolve pending fills ────────────────────────────────────
+        for symbol, pos in list(portfolio.get("positions", {}).items()):
+            if pos.get("fill_confirmed", True) or not pos.get("order_id"):
+                continue
+            order = self.get_order_status(pos["order_id"])
+            if order is None:
+                notes.append(f"{symbol}: order {pos['order_id']} unverifiable — treating as pending")
+                ok = False
+                continue
+            status = (order.get("status") or "").upper()
+            if status == "COMPLETE":
+                pos["fill_confirmed"] = True
+                avg = order.get("average_price") or 0
+                if avg > 0 and abs(avg - pos["entry_price"]) > 0.01:
+                    diff = (avg - pos["entry_price"]) * pos["quantity"]
+                    pos["entry_price"] = avg
+                    pos["cost_basis"] = pos.get("cost_basis", 0) + diff
+                    portfolio["cash"] -= diff
+                    notes.append(f"{symbol}: fill confirmed at ₹{avg:.2f} (entry rebased, cash adjusted ₹{-diff:+.2f})")
+                else:
+                    notes.append(f"{symbol}: fill confirmed")
+            elif status in ("REJECTED", "CANCELLED"):
+                portfolio["cash"] += pos.get("cost_basis", pos["entry_price"] * pos["quantity"])
+                portfolio["total_invested"] -= pos.get("cost_basis", 0)
+                del portfolio["positions"][symbol]
+                notes.append(f"{symbol}: order {status} — position removed, cash restored")
+            else:
+                notes.append(f"{symbol}: order still {status or 'UNKNOWN'} — awaiting fill")
+
+        # ── Pass 2: holdings diff ────────────────────────────────────────────
+        try:
+            holdings = {h["tradingsymbol"]: int(h.get("quantity", 0) or 0)
+                        for h in (self.kite.holdings() or [])}
+        except Exception as e:
+            print(f"  [Kite] ⚠️ Could not fetch holdings for reconciliation: {e}")
+            return notes + ["Holdings unavailable — reconciliation incomplete"], False
+
+        from datetime import timedelta
+        recent_cutoff = datetime.now().date() - timedelta(days=2)
+        for symbol, pos in portfolio.get("positions", {}).items():
+            if not pos.get("fill_confirmed", True):
+                continue  # still pending — handled above
+            try:
+                entry_recent = datetime.strptime(pos["entry_date"][:10], "%Y-%m-%d").date() >= recent_cutoff
+            except (ValueError, KeyError):
+                entry_recent = False
+            broker_qty = holdings.get(_strip_ns(symbol))
+            if broker_qty is None:
+                if not entry_recent:
+                    notes.append(f"{symbol}: held locally but NOT in Kite holdings — investigate")
+                    ok = False
+            elif broker_qty != pos["quantity"]:
+                notes.append(
+                    f"{symbol}: quantity mismatch — local {pos['quantity']}, Kite {broker_qty} — investigate"
+                )
+                ok = False
+
+        return notes, ok
+
     # -------------------------------------------------------------------------
     # Order execution
     # -------------------------------------------------------------------------

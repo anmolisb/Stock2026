@@ -42,16 +42,21 @@ from config import (
     EMERGENCY_BELOW_200_SMA, EMERGENCY_WARN_THRESHOLD,
     REGIME_EXIT_DAYS, REGIME_REENTRY_DAYS, REGIME_ENTRY_BUFFER_PCT,
 )
-from data.fetcher import get_bulk_price_data, get_nifty50_data, get_sector_data
-from data.nifty500 import get_nifty500_symbols
-from analysis.indicators import (
-    sma, rsi as rsi_series, atr_pct, price_return, relative_return,
-    high_52w_proximity, volume_ratio, max_drawdown, is_above_sma,
-    is_golden_cross, current_rsi, ema, macd, down_day_volume_ratio,
-    price_just_crossed_below_ema, relative_underperformance,
-    macd_just_flipped_negative,
+from data.fetcher import (
+    get_bulk_price_data, get_nifty50_data, get_sector_data,
+    get_india_vix_history, get_fundamentals,
 )
-from analysis.screener import rank_sectors, analyze_sectors, _normalize, passes_hard_filters
+from data.nifty500 import get_nifty500_symbols
+from analysis.indicators import sma, compute_market_breadth, is_above_sma
+from analysis.screener import (
+    rank_sectors, run_weekly_screen, _map_to_sector_index,
+)
+from analysis.entry_rules import (
+    check_regime, check_entry_rules, get_position_size_multiplier,
+)
+from analysis.exit_rules import check_all_exits
+from portfolio.portfolio import circuit_breaker_actions
+from execution.costs import buy_charges, sell_charges, sell_fill_price
 
 
 # =============================================================================
@@ -64,10 +69,13 @@ class Backtester:
         self.end_date = pd.Timestamp(end_date)
         self.initial_capital = capital
 
-        # Portfolio state
+        # Portfolio state — positions use the SAME schema as live portfolio.json
+        # so the real check_all_exits / circuit breaker operate on them directly.
         self.cash = capital
-        self.positions = {}     # {symbol: position_dict}
+        self.positions = {}     # {symbol: portfolio-format position dict}
         self.peak_value = capital
+        self.kill_switch = False
+        self._sector_rank_map = {}
 
         # Trade log
         self.trades = []
@@ -77,6 +85,8 @@ class Backtester:
         self.price_data = {}
         self.nifty_df = None
         self.sector_data = {}
+        self.vix_df = None
+        self.fundamentals = {}
 
         print(f"\n{'='*60}")
         print(f"  BACKTEST: {start_date} → {end_date}")
@@ -84,19 +94,86 @@ class Backtester:
         print(f"{'='*60}")
 
     # -------------------------------------------------------------------------
+    # Small state helpers (let the real strategy functions operate on us)
+    # -------------------------------------------------------------------------
+
+    def _vix_on(self, sim_date) -> float | None:
+        """Latest VIX close at or before sim_date, or None if unavailable."""
+        if self.vix_df is None or self.vix_df.empty:
+            return None
+        sl = self.vix_df[self.vix_df.index <= sim_date]
+        return float(sl["Close"].iloc[-1]) if len(sl) else None
+
+    def _portfolio_view(self, current_prices: dict) -> dict:
+        """A portfolio.json-shaped dict so circuit_breaker_actions can read us."""
+        return {
+            "cash": self.cash,
+            "positions": self.positions,
+            "peak_value": self.peak_value,
+            "total_invested": sum(p.get("cost_basis", 0) for p in self.positions.values()),
+        }
+
+    def _positions_by_sector(self) -> dict[str, int]:
+        counts = {}
+        for p in self.positions.values():
+            s = p.get("sector", "Unknown")
+            counts[s] = counts.get(s, 0) + 1
+        return counts
+
+    # NSE circuit limits cap genuine single-day moves near ±20%. A drop beyond
+    # this in the (already adjusted) close series is a corporate-action artifact
+    # — a demerger or large special dividend — not a tradeable crash.
+    CORP_ACTION_DROP = 0.35
+
+    def _rebase_corporate_actions(self, price_slice, current_prices):
+        """
+        Mirrors live reconcile_corporate_actions for the backtest: when a held
+        position's close drops beyond CORP_ACTION_DROP in a single day, rebase
+        its entry/stop/cost basis by the same factor (and quantity inversely)
+        so the simulated P&L isn't poisoned by a phantom -65% 'loss'. Without a
+        corporate-actions feed this threshold is the best available proxy.
+        """
+        for symbol, pos in self.positions.items():
+            df = price_slice.get(symbol)
+            if df is None or len(df) < 2:
+                continue
+            today = float(df["Close"].iloc[-1])
+            prev = float(df["Close"].iloc[-2])
+            if prev <= 0:
+                continue
+            day_ret = (today - prev) / prev
+            if day_ret <= -self.CORP_ACTION_DROP:
+                factor = today / prev
+                pos["entry_price"] = round(pos["entry_price"] * factor, 2)
+                pos["stop_loss"] = round(pos["stop_loss"] * factor, 2)
+                pos["cost_basis"] = round(pos.get("cost_basis", 0) * factor, 2)
+                pos["highest_close_since_entry"] = round(
+                    pos.get("highest_close_since_entry", today) * factor, 2)
+                if pos.get("trailing_stop_price"):
+                    pos["trailing_stop_price"] = round(pos["trailing_stop_price"] * factor, 2)
+                new_qty = max(1, int(round(pos["quantity"] / factor)))
+                pos["quantity"] = new_qty
+                print(f"  [Backtest] Corporate action on {symbol} "
+                      f"({day_ret:.0%} adj. move) — position rebased ×{factor:.3f}")
+
+    # -------------------------------------------------------------------------
     # Data loading
     # -------------------------------------------------------------------------
 
     def load_data(self):
         """Loads all historical price data needed for the backtest period."""
-        # Add 300-day buffer before start for indicator warm-up (200 SMA needs 200 days)
+        # The fetcher anchors downloads to TODAY, so size the window from today
+        # back past the warm-up start (start_date − 300d for the 200 SMA). Sizing
+        # from end_date would leave historical windows short of warm-up history
+        # and yield an empty universe early in the backtest.
         fetch_start = self.start_date - timedelta(days=300)
-        days_total = (self.end_date - fetch_start).days
+        days_total = (pd.Timestamp.today().normalize() - fetch_start).days
 
         print(f"\n[Loading data] Fetching {days_total} days of history...")
 
         self.nifty_df = get_nifty50_data(days=days_total)
         self.sector_data = get_sector_data(SECTOR_INDICES, days=days_total)
+        self.vix_df = get_india_vix_history(days=days_total)
 
         symbols = get_nifty500_symbols()
         print(f"[Loading data] Fetching price data for {len(symbols)} stocks...")
@@ -109,25 +186,50 @@ class Backtester:
         }
         print(f"[Loading data] ✓ {len(self.price_data)} stocks with sufficient history")
 
+        # Fundamentals: yfinance only exposes CURRENT fundamentals, so the
+        # market-cap / ROE / D/E gate carries mild lookahead bias in a backtest.
+        # We accept it (documented) — these are slow-moving and the gate is
+        # coarse. Liquidity, ATR and all price-based factors are point-in-time.
+        print(f"[Loading data] Fetching current fundamentals for {len(self.price_data)} stocks "
+              f"(disk-cached; mild lookahead on the fundamental gate)...")
+        self.fundamentals = {sym: get_fundamentals(sym) for sym in self.price_data}
+
     # -------------------------------------------------------------------------
     # Simulation
     # -------------------------------------------------------------------------
 
-    def run(self):
-        """Main backtest loop — simulates each trading day in sequence."""
-        self.load_data()
+    def reset_state(self):
+        """Resets portfolio/trade state so the same loaded data can be re-run
+        over a different window (used by walk-forward)."""
+        self.cash = self.initial_capital
+        self.positions = {}
+        self.peak_value = self.initial_capital
+        self.kill_switch = False
+        self._sector_rank_map = {}
+        self.trades = []
+        self.daily_values = []
+
+    def run(self, quiet: bool = False, skip_load: bool = False):
+        """
+        Main backtest loop — simulates each trading day in sequence.
+        quiet:     skip the verbose report, just return compute_metrics()
+        skip_load: reuse already-loaded data (walk-forward preloads once)
+        """
+        if not skip_load:
+            self.load_data()
 
         # Get all trading days in the backtest range
         if self.nifty_df is None:
             print("ERROR: Could not load Nifty 50 data")
-            return
+            return None
 
         trading_days = self.nifty_df.index[
             (self.nifty_df.index >= self.start_date) &
             (self.nifty_df.index <= self.end_date)
         ]
 
-        print(f"\n[Backtest] Simulating {len(trading_days)} trading days...\n")
+        if not quiet:
+            print(f"\n[Backtest] Simulating {len(trading_days)} trading days...\n")
 
         shortlist = []
         last_screen_week = None
@@ -151,38 +253,92 @@ class Backtester:
                 for sym, df in price_slice.items()
             }
 
-            # Weekly screen (run on Mondays or first day of each week)
+            # Point-in-time VIX (None if unavailable → real gate treats as caution)
+            vix = self._vix_on(sim_date)
+
+            # Weekly screen — runs once per ISO week, using the REAL screener
             week_num = sim_date.isocalendar()[1]
             if week_num != last_screen_week:
-                shortlist = self._run_screen(price_slice, nifty_slice, sector_slice, sim_date)
+                shortlist = self._run_screen(price_slice, nifty_slice, sector_slice)
                 last_screen_week = week_num
+                ranked = rank_sectors(sector_slice)
+                self._sector_rank_map = {n: i + 1 for i, n in enumerate(ranked)}
 
-            # Regime gate (returns allowed + size multiplier for sector-override path)
-            regime_ok, regime_size_mult = self._check_regime(nifty_slice, price_slice, sector_slice)
+            # Regime gate — REAL check_regime (Nifty 200SMA + breadth + VIX + sector override)
+            breadth_pct = compute_market_breadth(price_slice)
+            regime_result = check_regime(nifty_slice, vix, breadth_pct, sector_data=sector_slice)
+            regime_ok = regime_result["passed"]
+            regime_size_mult = regime_result.get("regime_size_multiplier", 1.0)
 
-            # Exit checks
+            # Rebase any held position through a corporate action before stops
+            # see an artificial -65% 'crash' (mirrors live reconciliation).
+            self._rebase_corporate_actions(price_slice, current_prices)
+
+            # If we're fully in cash, reset the drawdown high-water mark so a
+            # past drawdown can't lock out entries forever (see rebase_peak_if_flat).
+            if not self.positions and self.cash < self.peak_value:
+                self.peak_value = self.cash
+
+            # ── Circuit breaker (staged drawdown response) ──────────────────
+            cb = circuit_breaker_actions(self._portfolio_view(current_prices), current_prices)
+            cb_blocks_entries = cb["stage"] != "none"
+            for symbol in cb["to_exit"]:
+                df_s = price_slice.get(symbol)
+                if df_s is not None and not df_s.empty:
+                    self._execute_sell(symbol, float(df_s["Close"].iloc[-1]),
+                                       f"CircuitBreaker:{cb['stage']}", sim_date)
+            if cb["stage"] == "flatten":
+                self.kill_switch = True
+            if self.kill_switch:
+                cb_blocks_entries = True
+
+            # ── Exit checks — REAL check_all_exits per held position ────────
             for symbol in list(self.positions.keys()):
                 df_s = price_slice.get(symbol)
                 if df_s is None or df_s.empty:
                     continue
-                exit_result = self._check_exits(symbol, df_s, nifty_slice, sim_date)
-                if exit_result["exit"]:
-                    self._execute_sell(
-                        symbol, float(df_s["Close"].iloc[-1]),
-                        exit_result["reason"], sim_date
-                    )
+                result = check_all_exits(self.positions[symbol], df_s, nifty_slice)
+                # Persist trailing-stop / highest-close state between days
+                self.positions[symbol] = result["updated_position"]
+                if result["exit_signal"]:
+                    self._execute_sell(symbol, result["current_price"],
+                                       result["exit_reason"], sim_date)
 
-            # Entry checks (only if regime gate passed)
-            if regime_ok and len(self.positions) < MAX_POSITIONS:
+            # ── Entry checks — REAL check_entry_rules ───────────────────────
+            vix_mult = get_position_size_multiplier(vix)
+            combined_mult = vix_mult * regime_size_mult
+            entered_today = False
+            if regime_ok and not cb_blocks_entries and len(self.positions) < MAX_POSITIONS:
+                positions_by_sector = self._positions_by_sector()
+                total_capital = self.cash + sum(
+                    current_prices.get(s, p["entry_price"]) * p["quantity"]
+                    for s, p in self.positions.items()
+                )
                 for sym in shortlist:
+                    if entered_today:
+                        break  # one new position per day, matching live main.py
                     if sym in self.positions or sym not in price_slice:
                         continue
                     df_s = price_slice[sym]
-                    if self._check_entry(sym, df_s, nifty_slice, regime_size_mult):
-                        price = float(df_s["Close"].iloc[-1])
-                        self._execute_buy(sym, price, sim_date, regime_size_mult)
-                        if len(self.positions) >= MAX_POSITIONS:
-                            break
+                    funda = self.fundamentals.get(sym, {})
+                    sector_name = _map_to_sector_index(funda.get("sector"), set()) or "Unknown"
+                    if positions_by_sector.get(sector_name, 0) >= MAX_POSITIONS_PER_SECTOR:
+                        continue
+                    sector_rank = self._sector_rank_map.get(sector_name, 99)
+
+                    entry = check_entry_rules(
+                        symbol=sym, df=df_s, nifty_df=nifty_slice,
+                        sector_rank=sector_rank, in_shortlist=True,
+                        wallet_balance=self.cash,
+                        current_positions=list(self.positions.keys()),
+                        portfolio_drawdown=cb["drawdown"],
+                        total_capital=total_capital,
+                        size_multiplier=combined_mult,
+                    )
+                    if entry["buy_signal"]:
+                        self._execute_buy(sym, entry, sector_name, sim_date,
+                                          entered_via_override=(regime_size_mult < 1.0))
+                        entered_today = True
 
             # Record daily portfolio value
             total = self.cash + sum(
@@ -206,267 +362,78 @@ class Backtester:
                 final_price = float(df_s[df_s.index <= self.end_date]["Close"].iloc[-1])
                 self._execute_sell(sym, final_price, "Backtest end", self.end_date)
 
+        if quiet:
+            return self.compute_metrics()
         self._print_results()
+        return self.compute_metrics()
+
+    # -------------------------------------------------------------------------
+    # Metrics (single source of truth for both the report and walk-forward)
+    # -------------------------------------------------------------------------
+
+    def compute_metrics(self) -> dict:
+        """Headline performance metrics for the simulated window."""
+        if not self.daily_values:
+            return {"return": 0.0, "cagr": 0.0, "max_dd": 0.0, "sharpe": 0.0,
+                    "trades": 0, "win_rate": 0.0, "alpha": 0.0, "final_value": self.initial_capital}
+        dv = pd.DataFrame(self.daily_values).set_index("date")
+        final_value = dv["portfolio_value"].iloc[-1]
+        total_return = (final_value - self.initial_capital) / self.initial_capital
+        years = max((self.end_date - self.start_date).days / 365.25, 1e-9)
+        cagr = (final_value / self.initial_capital) ** (1 / years) - 1
+        max_dd = dv["drawdown"].min()
+        rets = dv["portfolio_value"].pct_change().dropna()
+        sharpe = (rets.mean() / rets.std() * (252 ** 0.5)) if rets.std() > 0 else 0.0
+
+        nifty_win = self.nifty_df[(self.nifty_df.index >= self.start_date) &
+                                  (self.nifty_df.index <= self.end_date)]["Close"]
+        nifty_ret = (nifty_win.iloc[-1] - nifty_win.iloc[0]) / nifty_win.iloc[0] if len(nifty_win) else 0.0
+
+        trades_df = pd.DataFrame(self.trades) if self.trades else pd.DataFrame()
+        win_rate = (len(trades_df[trades_df["pnl"] > 0]) / len(trades_df)) if len(trades_df) else 0.0
+        return {
+            "return": total_return, "cagr": cagr, "max_dd": max_dd, "sharpe": sharpe,
+            "trades": len(trades_df), "win_rate": win_rate,
+            "alpha": total_return - nifty_ret, "nifty_return": nifty_ret,
+            "final_value": final_value,
+        }
 
     # -------------------------------------------------------------------------
     # Strategy logic (mirrors main.py but operates on sliced historical data)
     # -------------------------------------------------------------------------
 
-    def _run_screen(self, price_slice, nifty_slice, sector_slice, sim_date) -> list[str]:
-        """Runs weekly screen, returns shortlist of top symbols."""
-        ranked = rank_sectors(sector_slice)
-        top_sectors = set(ranked[:TOP_SECTORS_COUNT])
-
-        scores = []
-        for sym, df in price_slice.items():
-            if len(df) < 220:
-                continue
-            price = float(df["Close"].iloc[-1])
-            if price > 3000:
-                continue
-
-            # Quick quality pass
-            atr = atr_pct(df)
-            if atr is None or not (ATR_PCT_MIN <= atr <= ATR_PCT_MAX):
-                continue
-
-            # Score
-            close = df["Close"]
-            nifty_close = nifty_slice["Close"]
-            r6 = price_return(close, 126)
-            r3 = price_return(close, 63)
-            rs = relative_return(close, nifty_close, 126)
-            prox = high_52w_proximity(close)
-            vr = volume_ratio(df["Volume"])
-            dd = max_drawdown(close, 126)
-
-            score = (
-                _normalize(r6, -0.30, 0.50) * SCORE_WEIGHTS["return_6m"] +
-                _normalize(r3, -0.20, 0.40) * SCORE_WEIGHTS["return_3m"] +
-                _normalize(rs, -0.20, 0.30) * SCORE_WEIGHTS["rs_vs_nifty"] +
-                _normalize(prox, 0.60, 1.00) * SCORE_WEIGHTS["high_52w_proximity"] +
-                _normalize(vr, 0.70, 1.50) * SCORE_WEIGHTS["volume_trend"] +
-                _normalize(dd, -0.60, -0.05) * SCORE_WEIGHTS["low_drawdown"] +
-                0.5 * (SCORE_WEIGHTS["rs_vs_sector"] + SCORE_WEIGHTS["eps_revision"] +
-                       SCORE_WEIGHTS["fundamental_gate"])
-            )
-            scores.append((sym, score))
-
-        scores.sort(key=lambda x: x[1], reverse=True)
-        return [sym for sym, _ in scores[:SHORTLIST_SIZE]]
-
-    def _check_regime(self, nifty_slice, price_slice, sector_slice=None) -> tuple[bool, float]:
+    def _run_screen(self, price_slice, nifty_slice, sector_slice) -> list[str]:
         """
-        Returns (allowed: bool, size_multiplier: float).
-
-        Mirrors analysis/entry_rules._nifty_cleared_for_entry:
-        1. Block if Nifty is >0.5% below 200 SMA (ignores noise dips)
-        2. Re-entry requires REGIME_REENTRY_DAYS consecutive days above
-        3. Sector-health override: if broad gate is closed but ≥1 sector
-           scores ≥ SECTOR_HEALTH_THRESHOLD, allow entries at 50% size.
+        Weekly shortlist via the REAL screener (analysis/screener.run_weekly_screen).
+        Same hard filters (price cap, liquidity, market cap, ATR, anti-speculation,
+        fundamental gate), same composite scoring, same sector rotation as live.
         """
-        if len(nifty_slice) < 200:
-            return False, 0.0
-
-        close = nifty_slice["Close"]
-        sma_200 = sma(close, 200).dropna()
-        if len(sma_200) == 0:
-            return False, 0.0
-
-        current_price = float(close.iloc[-1])
-        current_sma   = float(sma_200.iloc[-1])
-        gap_pct = (current_price - current_sma) / current_sma
-
-        broad_gate_open = False
-        if gap_pct >= -REGIME_ENTRY_BUFFER_PCT:
-            close_aligned = close.reindex(sma_200.index)
-            above = close_aligned > sma_200 * (1 - REGIME_ENTRY_BUFFER_PCT)
-            streak = sum(1 for _ in (
-                v for v in reversed(above.values) if v
-            ) for _ in [None] if True)
-            # Re-count properly
-            streak = 0
-            for val in reversed(above.values):
-                if val: streak += 1
-                else:   break
-            if streak >= REGIME_REENTRY_DAYS:
-                broad_gate_open = True
-
-        if broad_gate_open:
-            # Breadth check (advisory only — doesn't hard-block in sector-override mode)
-            above_count = sum(
-                1 for df in price_slice.values()
-                if df is not None and len(df) >= 200 and is_above_sma(df["Close"], 200)
-            )
-            total = len(price_slice)
-            if total > 0 and (above_count / total) < BREADTH_MIN_PCT:
-                return False, 0.0
-            return True, 1.0
-
-        # Broad gate closed — check sector health override
-        if sector_slice:
-            sector_scores = analyze_sectors(sector_slice, nifty_slice)
-            from config import SECTOR_HEALTH_THRESHOLD, SECTOR_OVERRIDE_SIZE_PCT
-            healthy = [n for n, s in sector_scores.items() if s["healthy"]]
-            if healthy:
-                return True, SECTOR_OVERRIDE_SIZE_PCT
-
-        return False, 0.0
-
-    def _check_entry(self, symbol: str, df: pd.DataFrame, nifty_slice: pd.DataFrame, size_mult: float = 1.0) -> bool:
-        """Returns True if all entry conditions are met."""
-        close = df["Close"]
-        if len(close) < 200:
-            return False
-
-        # Price > 50 SMA
-        if not is_above_sma(close, ENTRY_SMA_FAST):
-            return False
-
-        # Golden cross
-        if not is_golden_cross(close, ENTRY_SMA_FAST, ENTRY_SMA_SLOW):
-            return False
-
-        # RSI in range
-        rsi_val = current_rsi(close)
-        if rsi_val is None or not (ENTRY_RSI_MIN <= rsi_val <= ENTRY_RSI_MAX):
-            return False
-
-        # Sufficient cash
-        price = float(close.iloc[-1])
-        if self.cash < price:
-            return False
-
-        return True
-
-    def _check_exits(self, symbol: str, df: pd.DataFrame, nifty_slice: pd.DataFrame,
-                     sim_date) -> dict:
-        """Checks all 5 exit layers. Returns {exit: bool, reason: str}."""
-        pos = self.positions[symbol]
-        close = df["Close"]
-        current_price = float(close.iloc[-1])
-        entry_price = pos["entry_price"]
-        gain_pct = (current_price - entry_price) / entry_price
-
-        # Layer 0: Emergency exit (overrides 5-day minimum hold)
-        if len(close) >= 2:
-            prev_price = float(close.iloc[-2])
-            # Signal 1: Single-day crash ≥5%
-            single_day_drop = (current_price - prev_price) / prev_price
-            if single_day_drop <= -EMERGENCY_SINGLE_DAY_DROP:
-                return {"exit": True, "reason": f"L0:Emergency(crash{single_day_drop:.1%})"}
-
-            # Signal 2: Price just broke below 200-day SMA
-            if EMERGENCY_BELOW_200_SMA and len(close) >= 200:
-                sma200 = sma(close, 200)
-                sma200_val = sma200.iloc[-1]
-                sma200_prev = sma200.iloc[-2]
-                if (not pd.isna(sma200_val) and not pd.isna(sma200_prev)
-                        and current_price < float(sma200_val)
-                        and prev_price >= float(sma200_prev)):
-                    return {"exit": True, "reason": f"L0:Emergency(below200SMA)"}
-
-            # Signal 3: Panic volume on a red day
-            if len(df) >= 21:
-                today_vol = float(df["Volume"].iloc[-1])
-                avg_vol_20 = float(df["Volume"].iloc[-21:-1].mean())
-                if (current_price < prev_price and avg_vol_20 > 0
-                        and (today_vol / avg_vol_20) >= EMERGENCY_VOLUME_SPIKE):
-                    vol_ratio_val = today_vol / avg_vol_20
-                    return {"exit": True, "reason": f"L0:Emergency(panic{vol_ratio_val:.1f}xvol)"}
-
-            # Signal 4: Cascade — 3+ of 5 dip warnings fire (no 5-day guard)
-            warn_count = 0
-            if price_just_crossed_below_ema(close, DIP_WARN_EMA_PERIOD, DIP_WARN_EMA_ABOVE_MIN_DAYS):
-                warn_count += 1
-            rsi_v = current_rsi(close)
-            if rsi_v is not None and rsi_v < DIP_WARN_RSI_DROP_TO:
-                rsi_vals = rsi_series(close, 14).dropna()
-                if len(rsi_vals) >= 10 and (rsi_vals.tail(10) > DIP_WARN_RSI_DROP_FROM).any():
-                    warn_count += 1
-            dv = down_day_volume_ratio(df)
-            if dv and dv > DIP_WARN_VOLUME_RATIO:
-                warn_count += 1
-            if relative_underperformance(close, nifty_slice["Close"],
-                                         DIP_WARN_UNDERPERFORM_DAYS, DIP_WARN_UNDERPERFORM_PCT):
-                warn_count += 1
-            if macd_just_flipped_negative(close, DIP_WARN_MACD_MIN_POSITIVE_DAYS):
-                warn_count += 1
-            if warn_count >= EMERGENCY_WARN_THRESHOLD:
-                return {"exit": True, "reason": f"L0:Emergency(cascade{warn_count}/5)"}
-
-        # Layer 1: Hard stop
-        hard_stop = entry_price * (1 - HARD_STOP_PCT)
-        sma50_val = sma(close, 50).iloc[-1]
-        effective_stop = max(hard_stop, float(sma50_val)) if not pd.isna(sma50_val) else hard_stop
-        if current_price <= effective_stop:
-            return {"exit": True, "reason": "L1:HardStop"}
-
-        # Layer 2: Trailing stop
-        highest = max(pos.get("highest_close", entry_price), current_price)
-        pos["highest_close"] = highest
-        if gain_pct >= TRAILING_ACTIVATE_PCT:
-            pos["trailing_active"] = True
-        if pos.get("trailing_active"):
-            trail = highest * (1 - TRAILING_STOP_PCT)
-            old_trail = pos.get("trail_price") or 0.0   # None-safe default
-            pos["trail_price"] = max(trail, old_trail)
-            if current_price <= pos["trail_price"]:
-                return {"exit": True, "reason": "L2:TrailingStop"}
-
-        # Layer 3: Dip warnings (2 of 5)
-        # Only check after 5 trading days held — prevents buying into a stock
-        # that was already in a warning state and exiting the same/next day.
-        entry_date_ts = pd.Timestamp(pos["entry_date"])
-        days_held = len(df[df.index >= entry_date_ts])
-
-        if days_held >= 5:
-            warnings = 0
-            if price_just_crossed_below_ema(close, DIP_WARN_EMA_PERIOD, DIP_WARN_EMA_ABOVE_MIN_DAYS):
-                warnings += 1
-            rsi_val = current_rsi(close)
-            if rsi_val and rsi_val < DIP_WARN_RSI_DROP_TO:
-                rsi_vals = rsi_series(close, 14).dropna()
-                if len(rsi_vals) >= 10 and (rsi_vals.tail(10) > DIP_WARN_RSI_DROP_FROM).any():
-                    warnings += 1
-            dv = down_day_volume_ratio(df)
-            if dv and dv > DIP_WARN_VOLUME_RATIO:
-                warnings += 1
-            if relative_underperformance(close, nifty_slice["Close"],
-                                         DIP_WARN_UNDERPERFORM_DAYS, DIP_WARN_UNDERPERFORM_PCT):
-                warnings += 1
-            if macd_just_flipped_negative(close, DIP_WARN_MACD_MIN_POSITIVE_DAYS):
-                warnings += 1
-            if warnings >= DIP_WARN_TRIGGER_COUNT:
-                return {"exit": True, "reason": f"L3:DipWarning({warnings}/5)"}
-
-        # Layer 4: Regime exit
-        nifty_close = nifty_slice["Close"]
-        nifty_sma200 = sma(nifty_close, 200).dropna()
-        nifty_aligned = nifty_close.reindex(nifty_sma200.index)
-        if len(nifty_sma200) >= REGIME_EXIT_DAYS and (nifty_aligned < nifty_sma200).tail(REGIME_EXIT_DAYS).all():
-            return {"exit": True, "reason": "L4:RegimeExit"}
-
-        # Layer 5: Time stop
-        entry_date = pd.Timestamp(pos["entry_date"])
-        df_since_entry = df[df.index >= entry_date]
-        days_held = len(df_since_entry)
-        if days_held >= TIME_STOP_DAYS and gain_pct < TIME_STOP_MIN_GAIN_PCT:
-            return {"exit": True, "reason": f"L5:TimeStop({days_held}d,{gain_pct:.1%})"}
-
-        return {"exit": False, "reason": ""}
+        funda_slice = {sym: self.fundamentals.get(sym, {}) for sym in price_slice}
+        shortlist_df = run_weekly_screen(
+            price_data=price_slice,
+            nifty_df=nifty_slice,
+            sector_data=sector_slice,
+            fundamentals=funda_slice,
+        )
+        if shortlist_df is None or shortlist_df.empty:
+            return []
+        return shortlist_df["symbol"].tolist()
 
     # -------------------------------------------------------------------------
-    # Order execution
+    # Order execution (with real NSE transaction costs + slippage)
     # -------------------------------------------------------------------------
 
-    def _execute_buy(self, symbol: str, price: float, sim_date, size_mult: float = 1.0):
-        """Records a simulated buy. size_mult < 1.0 when sector-override path is active."""
-        stop = price * (1 - HARD_STOP_PCT)
-        risk_per_share = price - stop
-        risk_amount = self.cash * RISK_PER_TRADE_PCT * size_mult
-        quantity = max(1, int(risk_amount / risk_per_share)) if risk_per_share > 0 else 1
-        cost = price * quantity
+    def _execute_buy(self, symbol: str, entry: dict, sector: str, sim_date,
+                     entered_via_override: bool = False):
+        """
+        Records a simulated buy using the sizing decided by check_entry_rules.
+        Applies buy-side charges into the cost basis so P&L is net of friction.
+        """
+        price = entry["limit_price"]
+        quantity = entry["quantity"]
+        stop = entry["stop_loss"]
+        charges = buy_charges(price, quantity)
+        cost = price * quantity + charges
 
         if cost > self.cash:
             return
@@ -477,20 +444,28 @@ class Backtester:
             "entry_price": price,
             "entry_date": str(sim_date.date()),
             "quantity": quantity,
-            "cost": cost,
-            "highest_close": price,
-            "trailing_active": False,
-            "trail_price": None,
+            "stop_loss": stop,
+            "cost_basis": cost,
+            "highest_close_since_entry": price,
+            "trailing_stop_active": False,
+            "trailing_stop_price": None,
+            "sector": sector,
+            "entered_via_override": entered_via_override,
+            "last_seen_close": price,
+            "last_seen_date": str(sim_date.date()),
         }
 
     def _execute_sell(self, symbol: str, price: float, reason: str, sim_date):
-        """Records a simulated sell."""
+        """Records a simulated sell at a slightly adverse fill, net of charges."""
         if symbol not in self.positions:
             return
         pos = self.positions[symbol]
-        proceeds = price * pos["quantity"]
-        pnl = proceeds - pos["cost"]
-        pnl_pct = pnl / pos["cost"]
+        fill_price = sell_fill_price(price)
+        charges = sell_charges(fill_price, pos["quantity"])
+        proceeds = fill_price * pos["quantity"] - charges
+        cost_basis = pos.get("cost_basis", pos["entry_price"] * pos["quantity"])
+        pnl = proceeds - cost_basis
+        pnl_pct = pnl / cost_basis if cost_basis else 0.0
 
         self.cash += proceeds
         del self.positions[symbol]
@@ -503,13 +478,15 @@ class Backtester:
             "entry_date": pos["entry_date"],
             "exit_date": str(sim_date.date()),
             "entry_price": pos["entry_price"],
-            "exit_price": price,
+            "exit_price": fill_price,
             "quantity": pos["quantity"],
+            "charges": round(charges + 0, 2),
             "pnl": round(pnl, 2),
             "pnl_pct": round(pnl_pct, 4),
             "hold_days": hold_days,
             "exit_reason": reason,
         })
+
 
     # -------------------------------------------------------------------------
     # Results
@@ -695,6 +672,73 @@ def plot_equity_curve(backtester: Backtester):
 
 
 # =============================================================================
+# Walk-forward validation
+# =============================================================================
+
+def run_walk_forward(start_date, end_date, capital, window_months=6, step_months=3):
+    """
+    Rolling out-of-sample robustness check. This strategy fits no parameters,
+    so "walk-forward" here means: replay it over a series of consecutive
+    windows and report the distribution of outcomes — a single good (or bad)
+    period proves little; consistency across windows is what matters.
+
+    Data is loaded ONCE for the whole span, then each window is simulated by
+    resetting portfolio state and slicing (no re-download, no lookahead).
+    """
+    from dateutil.relativedelta import relativedelta  # provided by python-dateutil
+    span_start = pd.Timestamp(start_date)
+    span_end = pd.Timestamp(end_date)
+
+    bt = Backtester(str(span_start.date()), str(span_end.date()), capital)
+    bt.load_data()
+
+    windows = []
+    win_start = span_start
+    while True:
+        win_end = win_start + relativedelta(months=window_months)
+        if win_end > span_end:
+            win_end = span_end
+        windows.append((win_start, win_end))
+        if win_end >= span_end:
+            break
+        win_start = win_start + relativedelta(months=step_months)
+
+    print(f"\n{'='*72}")
+    print(f"  WALK-FORWARD — {len(windows)} windows of {window_months}m, step {step_months}m")
+    print(f"{'='*72}")
+    header = f"  {'Window':<24} {'Return':>9} {'Nifty':>8} {'Alpha':>8} {'MaxDD':>8} {'Sharpe':>7} {'Trades':>7} {'Win%':>6}"
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+
+    import io, contextlib
+    results = []
+    for (ws, we) in windows:
+        bt.start_date, bt.end_date = ws, we
+        bt.reset_state()
+        # Silence the per-week screener chatter; keep only the summary row.
+        with contextlib.redirect_stdout(io.StringIO()):
+            m = bt.run(quiet=True, skip_load=True)
+        results.append(m)
+        print(f"  {str(ws.date())}→{str(we.date())}  "
+              f"{m['return']:>+8.1%} {m['nifty_return']:>+7.1%} {m['alpha']:>+7.1%} "
+              f"{m['max_dd']:>+7.1%} {m['sharpe']:>7.2f} {m['trades']:>7} {m['win_rate']:>5.0%}")
+
+    rets = [r["return"] for r in results]
+    alphas = [r["alpha"] for r in results]
+    print("  " + "-" * (len(header) - 2))
+    pos = sum(1 for r in rets if r > 0)
+    beat = sum(1 for a in alphas if a > 0)
+    import statistics
+    print(f"  Windows profitable:    {pos}/{len(rets)}")
+    print(f"  Windows beating Nifty: {beat}/{len(rets)}")
+    print(f"  Median return: {statistics.median(rets):+.1%}  |  Median alpha: {statistics.median(alphas):+.1%}")
+    print(f"  Best: {max(rets):+.1%}  |  Worst: {min(rets):+.1%}")
+    print(f"{'='*72}")
+    print("  Consistency across windows matters more than any single number.")
+    return results
+
+
+# =============================================================================
 # CLI entry point
 # =============================================================================
 
@@ -708,6 +752,12 @@ if __name__ == "__main__":
                         help=f"Starting capital in INR (default: {TOTAL_CAPITAL})")
     parser.add_argument("--plot", action="store_true",
                         help="Show equity curve chart (requires matplotlib)")
+    parser.add_argument("--walkforward", action="store_true",
+                        help="Rolling out-of-sample robustness analysis")
+    parser.add_argument("--window-months", type=int, default=6,
+                        help="Walk-forward window length in months (default: 6)")
+    parser.add_argument("--step-months", type=int, default=3,
+                        help="Walk-forward step between windows in months (default: 3)")
     args = parser.parse_args()
 
     end_date = args.end or datetime.today().strftime("%Y-%m-%d")
@@ -717,8 +767,11 @@ if __name__ == "__main__":
         start_dt = datetime.today() - timedelta(days=int(args.years * 365.25))
         start_date = start_dt.strftime("%Y-%m-%d")
 
-    bt = Backtester(start_date=start_date, end_date=end_date, capital=args.capital)
-    bt.run()
-
-    if args.plot:
-        plot_equity_curve(bt)
+    if args.walkforward:
+        run_walk_forward(start_date, end_date, args.capital,
+                         window_months=args.window_months, step_months=args.step_months)
+    else:
+        bt = Backtester(start_date=start_date, end_date=end_date, capital=args.capital)
+        bt.run()
+        if args.plot:
+            plot_equity_curve(bt)

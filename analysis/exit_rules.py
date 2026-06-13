@@ -186,10 +186,15 @@ def check_all_exits(
 
     # -------------------------------------------------------------------------
     # Layer 4 — Regime exit (Nifty below 200 SMA for N consecutive days)
-    # Skipped on the day of purchase: when the sector-override path allowed an
-    # entry despite the broad market being below the 200 SMA, we must not
-    # immediately exit the position we just opened on the very same day.
-    # Minimum 1 full trading day must pass before this layer can trigger.
+    #
+    # EXEMPTION for sector-override entries: positions opened via the
+    # sector-health override were taken DELIBERATELY while Nifty was below its
+    # 200 SMA, at half size, accepting that macro headwind. It is self-defeating
+    # for the very same "Nifty below 200 SMA" condition to then force them out —
+    # that whipsaws every override entry within a day or two. Such positions are
+    # instead governed by their own hard stop, trailing stop, dip warnings and
+    # the emergency layer. Full-regime entries (entered_via_override is False)
+    # still get the macro regime exit. Day-0 is skipped regardless.
     # -------------------------------------------------------------------------
     nifty_close = nifty_df["Close"]
     nifty_sma200 = sma(nifty_close, 200).dropna()
@@ -198,13 +203,18 @@ def check_all_exits(
         (nifty_aligned < nifty_sma200).tail(REGIME_EXIT_DAYS).all()
     ) if len(nifty_sma200) >= REGIME_EXIT_DAYS else False
 
-    layer4_triggered = bool(consecutive_below) and days_held_so_far >= 1
+    entered_via_override = bool(position.get("entered_via_override", False))
+    layer4_triggered = (
+        bool(consecutive_below) and days_held_so_far >= 1 and not entered_via_override
+    )
     layers["Layer 4 — Regime Exit"] = {
         "triggered": layer4_triggered,
         "note": (
             f"Nifty below 200 SMA for {REGIME_EXIT_DAYS} consecutive days"
             if layer4_triggered
-            else ("Skipped — position opened today (sector override entry)"
+            else ("Exempt — sector-override entry (governed by stock-level stops)"
+                  if consecutive_below and entered_via_override
+                  else "Skipped — position opened today (sector override entry)"
                   if days_held_so_far < 1 and consecutive_below
                   else "Market regime healthy")
         ),

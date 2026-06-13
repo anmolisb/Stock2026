@@ -18,7 +18,7 @@ from config import (
     TOTAL_CAPITAL, RISK_PER_TRADE_PCT, HARD_STOP_PCT,
     ENTRY_PRICE_BUFFER_PCT, MAX_POSITIONS, MAX_POSITIONS_PER_SECTOR,
     PORTFOLIO_DRAWDOWN_HALT, MAX_POSITION_PCT, MAX_TRADE_RISK_PCT,
-    SECTOR_HEALTH_THRESHOLD, SECTOR_OVERRIDE_SIZE_PCT,
+    SECTOR_HEALTH_THRESHOLD, SECTOR_OVERRIDE_SIZE_PCT, TOP_SECTORS_COUNT,
 )
 from analysis.indicators import (
     is_above_sma, is_golden_cross, current_rsi, sma
@@ -281,12 +281,14 @@ def calculate_position_size(
     max_position_value = total_capital * MAX_POSITION_PCT
 
     qty = int(risk_target / risk_per_share)
-    # Concentration + affordability caps
-    qty = min(qty, int(max_position_value / limit_price), int(available_cash / limit_price))
+    # Concentration + affordability caps. The cash cap keeps ~0.3% headroom so
+    # transaction charges (STT, stamp duty, etc.) never push cost above cash.
+    cash_per_share = limit_price * 1.003
+    qty = min(qty, int(max_position_value / limit_price), int(available_cash / cash_per_share))
 
     if qty < 1:
         # Sizing wants a single share — permit only within the hard safety rails.
-        affordable = limit_price <= available_cash
+        affordable = cash_per_share <= available_cash
         within_concentration = limit_price <= max_position_value
         within_risk_ceiling = risk_per_share <= total_capital * MAX_TRADE_RISK_PCT
         if affordable and within_concentration and within_risk_ceiling:
@@ -411,9 +413,9 @@ def check_entry_rules(
     check("No earnings in next 7 days", not has_earnings_soon,
           "Earnings soon — skip" if has_earnings_soon else "Clear of earnings")
 
-    # Rule 6: Top 3 sectors only
-    sector_ok = sector_rank <= 3
-    check(f"Sector in top {3}", sector_ok,
+    # Rule 6: Top N sectors only
+    sector_ok = sector_rank <= TOP_SECTORS_COUNT
+    check(f"Sector in top {TOP_SECTORS_COUNT}", sector_ok,
           f"Sector rank #{sector_rank}")
 
     # Rule 7: Not strongly negative sentiment

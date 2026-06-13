@@ -38,9 +38,11 @@ def passes_hard_filters(
     Hard filters:
     1. Price ≤ MAX_STOCK_PRICE
     2. Enough data (200+ days for SMA)
-    3. ATR% between 1.5%–5% (moves enough but not too wild)
-    4. Anti-speculation filter (turnover < 3% of market cap)
-    5. Fundamental quality gate (ROE, D/E, earnings growth)
+    3. Liquidity: 20-day average turnover ≥ MIN_AVG_TURNOVER_CR
+    4. Market cap ≥ MIN_MARKET_CAP_CR (skipped if data unavailable)
+    5. ATR% between 1.5%–5% (moves enough but not too wild)
+    6. Anti-speculation filter (turnover < 3% of market cap)
+    7. Fundamental quality gate (ROE, D/E, earnings growth)
     """
     # 1. Price cap
     if current_price > MAX_STOCK_PRICE:
@@ -50,7 +52,17 @@ def passes_hard_filters(
     if len(df) < 200:
         return False, f"Insufficient data ({len(df)} days)"
 
-    # 3. ATR volatility range
+    # 3. Liquidity floor: 20-day average daily turnover (1 Cr = ₹1e7)
+    avg_turnover = float((df["Close"] * df["Volume"]).tail(20).mean())
+    if avg_turnover < MIN_AVG_TURNOVER_CR * 1e7:
+        return False, f"Avg turnover ₹{avg_turnover / 1e7:.1f} Cr < {MIN_AVG_TURNOVER_CR} Cr (too illiquid)"
+
+    # 4. Market cap floor (soft — skip if data unavailable)
+    market_cap = fundamentals.get("market_cap")
+    if market_cap and market_cap > 0 and market_cap < MIN_MARKET_CAP_CR * 1e7:
+        return False, f"Market cap ₹{market_cap / 1e7:.0f} Cr < {MIN_MARKET_CAP_CR} Cr"
+
+    # 5. ATR volatility range
     atr = atr_pct(df)
     if atr is None:
         return False, "ATR calculation failed"
@@ -59,8 +71,7 @@ def passes_hard_filters(
     if atr > ATR_PCT_MAX:
         return False, f"ATR {atr:.2%} too high (stock too volatile)"
 
-    # 4. Anti-speculation: daily turnover should be < ANTI_SPEC_TURNOVER_PCT of market cap
-    market_cap = fundamentals.get("market_cap")
+    # 6. Anti-speculation: daily turnover should be < ANTI_SPEC_TURNOVER_PCT of market cap
     if market_cap and market_cap > 0:
         avg_volume = float(df["Volume"].tail(10).mean())
         approx_daily_turnover = avg_volume * current_price
@@ -69,7 +80,7 @@ def passes_hard_filters(
         if turnover_ratio > ANTI_SPEC_TURNOVER_PCT:
             return False, f"Speculation filter: turnover {turnover_ratio:.2%} of mktcap"
 
-    # 5. Fundamental quality gate (soft — skip if data unavailable)
+    # 7. Fundamental quality gate (soft — skip if data unavailable)
     roe = fundamentals.get("roe")
     de = fundamentals.get("debt_to_equity")
     eg = fundamentals.get("earnings_growth")
