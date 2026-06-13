@@ -1,0 +1,36 @@
+[
+  {
+    "type": "ADD_CAPITAL",
+    "amount": 10000.0,
+    "reason": "Initial setup",
+    "timestamp": "2026-06-13 09:53:18",
+    "previous_balance": 5000.0,
+    "new_balance": 15000.0
+  },
+  {
+    "type": "REMOVE_CAPITAL",
+    "amount": 3000.0,
+    "reason": "Profit withdrawal",
+    "timestamp": "2026-06-13 09:53:18",
+    "previous_balance": 15000.0,
+    "new_balance": 12000.0
+  },
+  {
+    "type": "SET_CAPITAL",
+    "amount": 25000.0,
+    "delta": 13000.0,
+    "reason": "Reconciliation - monthly deposit",
+    "timestamp": "2026-06-13 09:53:26",
+    "previous_total": 12000.0,
+    "new_total": 25000.0
+  },
+  {
+    "type": "SET_CAPITAL",
+    "amount": 50000.0,
+    "delta": 25000.0,
+    "reason": "Updated reconciliation",
+    "timestamp": "2026-06-13 09:54:24",
+    "previous_balance": 25000.0,
+    "new_balance": 50000.0
+  }
+]

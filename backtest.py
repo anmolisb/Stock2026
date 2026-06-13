@@ -15,6 +15,7 @@
 import sys
 import os
 import argparse
+import json
 from datetime import datetime, timedelta, date
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -52,6 +53,32 @@ from analysis.indicators import (
     macd_just_flipped_negative,
 )
 from analysis.screener import rank_sectors, analyze_sectors, _normalize, passes_hard_filters
+
+
+# =============================================================================
+# Helper: Auto-detect current capital from portfolio
+# =============================================================================
+
+def get_current_portfolio_capital() -> float:
+    """
+    Reads current total capital from portfolio.json (if it exists).
+    Falls back to TOTAL_CAPITAL from config if portfolio doesn't exist yet.
+    
+    This allows backtest to auto-use your actual current capital balance
+    instead of hardcoded TOTAL_CAPITAL.
+    """
+    try:
+        from portfolio.capital_manager import get_portfolio_value
+        from portfolio.portfolio import load_portfolio
+        
+        portfolio = load_portfolio()
+        stats = get_portfolio_value(portfolio)
+        current_capital = stats["total_value"]
+        
+        return current_capital
+    except (FileNotFoundError, ImportError, json.JSONDecodeError, KeyError):
+        # Portfolio doesn't exist yet, or import failed
+        return TOTAL_CAPITAL
 
 
 # =============================================================================
@@ -704,8 +731,8 @@ if __name__ == "__main__":
                         help="Number of years to backtest (default: 1)")
     parser.add_argument("--start", type=str, help="Start date YYYY-MM-DD (overrides --years)")
     parser.add_argument("--end", type=str, help="End date YYYY-MM-DD (default: today)")
-    parser.add_argument("--capital", type=float, default=TOTAL_CAPITAL,
-                        help=f"Starting capital in INR (default: {TOTAL_CAPITAL})")
+    parser.add_argument("--capital", type=float, default=None,
+                        help=f"Starting capital in INR (default: auto-detect from portfolio, fallback {TOTAL_CAPITAL})")
     parser.add_argument("--plot", action="store_true",
                         help="Show equity curve chart (requires matplotlib)")
     args = parser.parse_args()
@@ -717,7 +744,10 @@ if __name__ == "__main__":
         start_dt = datetime.today() - timedelta(days=int(args.years * 365.25))
         start_date = start_dt.strftime("%Y-%m-%d")
 
-    bt = Backtester(start_date=start_date, end_date=end_date, capital=args.capital)
+    # Use provided capital, or auto-detect from portfolio
+    capital = args.capital if args.capital is not None else get_current_portfolio_capital()
+
+    bt = Backtester(start_date=start_date, end_date=end_date, capital=capital)
     bt.run()
 
     if args.plot:
